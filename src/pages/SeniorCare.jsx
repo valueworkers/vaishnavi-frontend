@@ -347,7 +347,7 @@ const SeniorCare = () => {
         options.search !== undefined ? String(options.search || '').trim() : null
       let apiUrl = url
       if (!apiUrl) {
-        const base = `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/`
+        const base = `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/`
         if (searchQ) {
           const built = new URL(base)
           built.searchParams.set('search', searchQ)
@@ -591,7 +591,7 @@ const SeniorCare = () => {
       try {
         const accessToken = localStorage.getItem('access_token')
         const response = await axios.get(
-          `${import.meta.env.VITE_BASEURL_CARE}/booking/public-services/service_dropdown/?service_type=${encodeURIComponent(serviceType)}`,
+          `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/public-services/service_dropdown/?service_type=${encodeURIComponent(serviceType)}`,
           {
             headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
           }
@@ -617,21 +617,13 @@ const SeniorCare = () => {
       setIsLoadingPackages(true)
       setPackagesError('')
       try {
-        const accessToken = localStorage.getItem('access_token')
-        const base = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
-        const response = await axios.get(
-          `${base}/booking/packages/by_belongs_to/`,
-          {
-            params: {
-              id: selectedServiceOption.id,
-              entity: 'service',
-            },
-            headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-          }
-        )
-        const payload = response.data
-        const items = Array.isArray(payload) ? payload : (payload?.results ?? [])
-        const normalized = items.map((pkg) => {
+        const { fetchPackagesByBelongsTo } = await import('../api/bookingApi')
+        const items = await fetchPackagesByBelongsTo({
+          entity: 'service',
+          id: selectedServiceOption.id,
+          packageType: 'CLIENT_SIDE',
+        })
+        const normalized = (Array.isArray(items) ? items : []).map((pkg) => {
           const amount = toNum(pkg.price)
           const period = String(pkg.period || 'DAILY').toUpperCase()
           const unit = periodUnitLabel(period)
@@ -643,9 +635,16 @@ const SeniorCare = () => {
           }
         })
         setPackageOptions(normalized)
+        setPackagesError('')
       } catch (error) {
         setPackageOptions([])
-        setPackagesError('Failed to load packages. Please try again.')
+        const { friendlyPackagesError } = await import('../api/bookingApi')
+        const msg = friendlyPackagesError(error, 'Failed to load packages. Please try again.')
+        if (/no packages found/i.test(msg)) {
+          setPackagesError('')
+        } else {
+          setPackagesError(msg)
+        }
       } finally {
         setIsLoadingPackages(false)
       }
@@ -698,7 +697,7 @@ const SeniorCare = () => {
     setServiceAvailabilityError('')
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/availability/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/availability/`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           params: {
@@ -1218,7 +1217,7 @@ const SeniorCare = () => {
       }
 
       const response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/`,
         formData,
         {
           headers: {
@@ -1337,7 +1336,7 @@ const SeniorCare = () => {
       }
 
       const response = await axios.patch(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
         formData,
         {
           headers: {
@@ -1376,7 +1375,7 @@ const SeniorCare = () => {
 
     try {
       const response = await axios.delete(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
         {
           headers: {
             'Authorization': `Bearer ${accessToken}`
@@ -1408,7 +1407,7 @@ const SeniorCare = () => {
     formData.append('id_proof', idProof || '')
     formData.append('id_proof_number', idProofNumber || '')
     const response = await axios.patch(
-      `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+      `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
       formData,
       {
         headers: {
@@ -2046,7 +2045,7 @@ const SeniorCare = () => {
 
     try {
       setIsSubmittingPackageRequest(true)
-      await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/booking/contact-bookings/`, {
+      await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/api/billing/contact-bookings/`, {
         patient: Number(patientId),
         address: fallbackAddress,
         service: Number(serviceId),
@@ -2505,22 +2504,14 @@ const SeniorCare = () => {
     setIsSubmittingUpfrontPayment(true)
     setUpfrontPaymentError('')
     try {
-      await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/payments/upfront-payment/`,
-        {
-          primary_order_id: Number(upfrontPaymentOrderId),
-          amount: amount.toFixed(2),
-          method: upfrontPaymentForm.method,
-          reference: String(upfrontPaymentForm.reference || 'upfront-payment').trim() || 'upfront-payment',
-          paid_date: upfrontPaymentForm.paidDate,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-        }
-      )
+      const { submitUpfrontPayment } = await import('../api/bookingApi')
+      await submitUpfrontPayment({
+        primary_order_id: Number(upfrontPaymentOrderId),
+        amount: amount.toFixed(2),
+        method: upfrontPaymentForm.method,
+        reference: String(upfrontPaymentForm.reference || 'upfront-payment').trim() || 'upfront-payment',
+        paid_date: upfrontPaymentForm.paidDate,
+      })
       setShowUpfrontPaymentModal(false)
       setUpfrontPaymentOrderId(null)
       showAlert('Booking and upfront payment recorded successfully.', 'success')
@@ -2671,7 +2662,7 @@ const SeniorCare = () => {
     let response = null
     try {
       response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/bookings/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/bookings/`,
         payload,
         {
           headers: {

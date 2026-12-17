@@ -62,7 +62,7 @@ const MyBookings = () => {
     setError('')
 
     try {
-      const apiUrl = url ? resolveApiUrl(url) || url : `${baseUrl()}/booking/invoices/`
+      const apiUrl = url ? resolveApiUrl(url) || url : `${baseUrl()}/api/billing/invoices/`
       const response = await axios.get(apiUrl, {
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -183,7 +183,7 @@ const MyBookings = () => {
       }
 
       const response = await axios.post(
-        `${baseUrl()}/booking/payments/`,
+        `${baseUrl()}/api/billing/payments/`,
         payload,
         {
           headers: {

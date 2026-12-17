@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import axios from 'axios';
 
-export const EMPLOYEE_BULK_UPLOAD_PATH = '/accounts/employees-bulk-upload/';
+export const EMPLOYEE_BULK_UPLOAD_PATH = '/api/auth/employees-bulk-upload/';
 
 /** Served from `public/templates/` (source: `.cursor/rules/docs/employee_bulk_upload_template.xlsx`). */
 export const EMPLOYEE_BULK_UPLOAD_TEMPLATE_URL = '/templates/employee_bulk_upload_template.xlsx';

@@ -1,9 +1,38 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
-import { FiMapPin, FiPackage, FiPlus, FiEdit2, FiTrash2, FiGrid } from 'react-icons/fi';
+import { FiPackage, FiPlus, FiEdit2, FiTrash2, FiGrid } from 'react-icons/fi';
 import { hasOwnerPrivileges } from '../../utils/authRoles';
+import { fetchPackagesByBelongsTo, friendlyPackagesError } from '../../api/bookingApi';
 
 const baseUrl = () => `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
+
+const money2 = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : '0.00';
+};
+
+const normalizePackageRow = (p) => ({
+  id: p.id,
+  name: p.name ?? '',
+  price: p.price != null ? (typeof p.price === 'string' ? parseFloat(p.price) : p.price) : 0,
+  registration_fees:
+    p.registration_fees != null
+      ? typeof p.registration_fees === 'string'
+        ? parseFloat(p.registration_fees)
+        : p.registration_fees
+      : p.registration_fee != null
+        ? typeof p.registration_fee === 'string'
+          ? parseFloat(p.registration_fee)
+          : p.registration_fee
+        : 0,
+  is_active: p.is_active,
+  period: p.period ?? 'DAILY',
+  package_type: p.package_type ?? '',
+  belong_to: p.belong_to,
+  belongs_to_type: p.belongs_to_type,
+  desc: p.desc ?? p.description ?? '',
+  duration: p.duration ?? p.period ?? '',
+});
 
 // ─────────────────────────────────────────────
 // COMPONENT
@@ -85,7 +114,7 @@ const LocationPackage = () => {
     setIsLoadingLocations(true);
     setLocationError('');
     try {
-      const response = await axios.get(`${baseUrl()}/booking/location/`, {
+      const response = await axios.get(`${baseUrl()}/api/billing/locations/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       const results = response.data?.results ?? (Array.isArray(response.data) ? response.data : []);
@@ -154,7 +183,7 @@ const LocationPackage = () => {
     setIsLoadingServiceTypeServices(true);
     setServiceTypeServicesError('');
     try {
-      const response = await axios.get(`${baseUrl()}/management/services/service_dropdown/`, {
+      const response = await axios.get(`${baseUrl()}/api/catalog/services/dropdown/`, {
         params: { service_type: type },
         headers: { Authorization: `Bearer ${accessToken}` },
       });
@@ -171,14 +200,13 @@ const LocationPackage = () => {
   }, []);
 
   useEffect(() => {
-    if (packageType === 'service' && isVsreOwner) {
-      loadServicesByType(serviceType);
-      setService('');
-      setSelectedPkg(null);
-      setServicePackages([]);
-      setPackagesError('');
-    }
-  }, [packageType, serviceType, isVsreOwner, loadServicesByType]);
+    if (!isVsreOwner) return;
+    loadServicesByType(serviceType);
+    setService('');
+    setSelectedPkg(null);
+    setServicePackages([]);
+    setPackagesError('');
+  }, [serviceType, isVsreOwner, loadServicesByType]);
 
   const loadClientServicesDropdown = useCallback(async () => {
     const accessToken = localStorage.getItem('access_token');
@@ -189,7 +217,7 @@ const LocationPackage = () => {
     setIsLoadingClientServices(true);
     setClientServicesError('');
     try {
-      const response = await axios.get(`${baseUrl()}/management/services/service_dropdown/`, {
+      const response = await axios.get(`${baseUrl()}/api/catalog/services/dropdown/`, {
         params: { service_type: 'CLIENT_SIDE' },
         headers: { Authorization: `Bearer ${accessToken}` },
       });
@@ -225,7 +253,7 @@ const LocationPackage = () => {
     setServiceError('');
     
     try {
-      const response = await axios.get(`${baseUrl()}/management/services/?venue__location=${locationId}`, {
+      const response = await axios.get(`${baseUrl()}/api/catalog/services/?venue__location=${locationId}`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       
@@ -326,112 +354,45 @@ const LocationPackage = () => {
     }
   }, [location, isVsreOwner, loadServicesForLocation]);
 
-  // Load packages for selected service or venue from API
+  // Visible flow (§16): packages for selected service via by_belongs_to + list fallback
   const loadPackagesForService = useCallback(async (serviceId) => {
-    const accessToken = localStorage.getItem('access_token');
-    if (!accessToken) {
+    if (!serviceId) {
+      setServicePackages([]);
+      return;
+    }
+    if (!localStorage.getItem('access_token')) {
       setPackagesError('Authorization token missing. Please log in again.');
       return;
     }
-    
+
     setIsLoadingPackages(true);
     setPackagesError('');
-    
-    // Determine entity and ID based on packageType
-    let entity = 'service';
-    let id = serviceId;
-    
-    if (packageType === 'venue') {
-      if (!selectedVenue) {
-        setPackagesError('Please select a venue to view venue packages.');
-        setIsLoadingPackages(false);
-        return;
-      }
-      entity = 'venue';
-      id = selectedVenue;
-    } else if (packageType === 'client') {
-      if (!selectedClientService) {
-        setPackagesError('Please select a client service to view packages.');
-        setIsLoadingPackages(false);
-        return;
-      }
-      entity = 'service';
-      id = selectedClientService;
-    } else {
-      // For service packages, require serviceId
-      if (!serviceId) {
-        setIsLoadingPackages(false);
-        return;
-      }
-    }
-    
     try {
-      // API format: /booking/packages/by_belongs_to/?id={id}&entity={entity}
-      const response = await axios.get(
-        `${baseUrl()}/booking/packages/by_belongs_to/?id=${encodeURIComponent(id)}&entity=${entity}`,
-        { headers: { Authorization: `Bearer ${accessToken}` } }
-      );
-      const raw = response.data;
-      const list = Array.isArray(raw) ? raw : (raw?.results ?? []);
-      const normalized = list.map((p) => ({
-        id: p.id,
-        name: p.name ?? '',
-        price: p.price != null ? (typeof p.price === 'string' ? parseFloat(p.price) : p.price) : 0,
-        registration_fees:
-          p.registration_fees != null
-            ? (typeof p.registration_fees === 'string' ? parseFloat(p.registration_fees) : p.registration_fees)
-            : p.registration_fee != null
-              ? (typeof p.registration_fee === 'string' ? parseFloat(p.registration_fee) : p.registration_fee)
-            : 0,
-        is_active: p.is_active,
-        period: p.period ?? p.package_type ?? 'DAILY',
-        package_type: p.package_type ?? '',
-        belong_to: p.belong_to,
-        belongs_to_type: p.belongs_to_type,
-        desc: p.desc ?? p.description ?? '',
-        duration: p.duration ?? p.period ?? p.package_type ?? '',
-      }));
-      
-      if (packageType === 'venue') {
-        setVenuePackages(normalized);
-      } else if (packageType === 'client') {
-        setClientPackages(normalized);
-      } else {
-        setServicePackages(normalized);
-      }
+      const list = await fetchPackagesByBelongsTo({
+        entity: 'service',
+        id: serviceId,
+        packageType: serviceType,
+      });
+      setServicePackages(list.map(normalizePackageRow));
     } catch (err) {
       console.error('Error fetching packages:', err);
-      const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to fetch packages';
-      setPackagesError(msg);
-      if (packageType === 'venue') {
-        setVenuePackages([]);
-      } else if (packageType === 'client') {
-        setClientPackages([]);
-      } else {
-        setServicePackages([]);
-      }
+      setPackagesError(friendlyPackagesError(err, 'Failed to fetch packages'));
+      setServicePackages([]);
     } finally {
       setIsLoadingPackages(false);
     }
-  }, [packageType, selectedVenue, selectedClientService]);
+  }, [serviceType]);
 
   useEffect(() => {
-    if (isVsreOwner) {
-      if (packageType === 'venue' && selectedVenue) {
-        loadPackagesForService('');
-      } else if (packageType === 'client' && selectedClientService) {
-        loadPackagesForService('');
-      } else if (packageType === 'service' && service) {
-        loadPackagesForService(service);
-      }
+    if (isVsreOwner && service) {
+      loadPackagesForService(service);
     }
-  }, [service, packageType, selectedVenue, selectedClientService, isVsreOwner, loadPackagesForService]);
+  }, [service, isVsreOwner, loadPackagesForService]);
 
   const locationData = location ? (localData[location] ?? { label: locationsList.find((l) => String(l.id ?? l.pk ?? l.name) === location)?.locality ?? locationsList.find((l) => String(l.id ?? l.pk ?? l.name) === location)?.name ?? location, services: {} }) : null;
   const serviceKeys = locationData ? Object.keys(locationData.services || {}) : [];
   const serviceData = locationData && service ? (locationData.services || {})[service] : null;
-  const packages =
-    packageType === 'venue' ? venuePackages : packageType === 'client' ? clientPackages : servicePackages;
+  const packages = servicePackages;
 
   const handleLocationChange = async (val) => {
     setLocation(val);
@@ -477,7 +438,7 @@ const LocationPackage = () => {
     setLocationError('');
     try {
       const response = await axios.post(
-        `${baseUrl()}/booking/location/`,
+        `${baseUrl()}/api/billing/locations/`,
         {
           location_type: payload.location_type === 'Partners' ? 'CLIENT' : (payload.location_type === 'In_House' ? 'IN_HOUSE' : (payload.location_type || 'IN_HOUSE')),
           building_name: payload.building_name || '',
@@ -537,7 +498,7 @@ const LocationPackage = () => {
     setIsDeletingLocation(true);
     setLocationError('');
     try {
-      await axios.delete(`${baseUrl()}/booking/location/${locationKey}/`, {
+      await axios.delete(`${baseUrl()}/api/billing/locations/${locationKey}/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (location === locationKey) {
@@ -613,70 +574,40 @@ const LocationPackage = () => {
     setIsSavingPackage(true);
     setPackagesError('');
     try {
-      let objectId;
-      if (packageType === 'venue' && selectedVenue) {
-        objectId = Number(selectedVenue);
-      } else if (packageType === 'client' && selectedClientService) {
-        objectId = Number(selectedClientService);
-      } else {
-        objectId = Number(serviceKey);
-      }
-      
-      const registrationFees = Number(pkg.registration_fees ?? pkg.registration_fee) || 0;
+      const objectId = Number(serviceKey);
+      const packageTypeValue =
+        serviceType === 'CLIENT_SIDE' ? 'CLIENT_SIDE' : serviceType === 'OPD' ? 'OPD' : 'IN_HOUSE';
 
       const payload = {
         object_id: objectId,
         name: pkg.name ?? '',
         description: pkg.description ?? pkg.desc ?? '',
-        price: Number(pkg.price) || 0,
-        registration_fees: registrationFees,
+        price: money2(pkg.price),
+        registration_fees: money2(pkg.registration_fees ?? pkg.registration_fee ?? 0),
         period: String(pkg.period ?? 'DAILY').toUpperCase(),
+        package_type: packageTypeValue,
         belongs_to_type: 'service',
       };
-      const response = await axios.post(`${baseUrl()}/booking/packages/`, payload, {
+      const response = await axios.post(`${baseUrl()}/api/billing/packages/`, payload, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      const created = response.data;
-      const normalized = {
-        id: created.id,
-        name: created.name ?? '',
-        price: created.price != null ? (typeof created.price === 'string' ? parseFloat(created.price) : created.price) : 0,
-        registration_fees:
-          created.registration_fees != null
-            ? (typeof created.registration_fees === 'string'
-                ? parseFloat(created.registration_fees)
-                : created.registration_fees)
-            : created.registration_fee != null
-              ? (typeof created.registration_fee === 'string'
-                  ? parseFloat(created.registration_fee)
-                  : created.registration_fee)
-              : Number(pkg.registration_fees) || 0,
-        is_active: created.is_active,
-        period: created.period ?? pkg.period ?? 'DAILY',
-        package_type: created.package_type ?? 'OPD',
-        belong_to: created.belong_to,
-        belongs_to_type: created.belongs_to_type ?? (packageType === 'venue' ? 'venue' : 'service'),
-        desc: created.description ?? created.desc ?? '',
-        duration: created.duration ?? created.package_type ?? '',
-      };
-      
-      if (packageType === 'venue') {
-        setVenuePackages((prev) => [...prev, normalized]);
-      } else if (packageType === 'client') {
-        setClientPackages((prev) => [...prev, normalized]);
-      } else {
-        setServicePackages((prev) => [...prev, normalized]);
-      }
+      const normalized = normalizePackageRow({
+        ...response.data,
+        period: response.data?.period ?? pkg.period ?? 'DAILY',
+        package_type: response.data?.package_type ?? packageTypeValue,
+        desc: response.data?.description ?? response.data?.desc ?? pkg.desc ?? '',
+      });
+      setServicePackages((prev) => [...prev, normalized]);
       return true;
     } catch (err) {
       console.error('Error creating package:', err);
       const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to create package';
-      setPackagesError(msg);
+      setPackagesError(typeof msg === 'string' ? msg : 'Failed to create package');
       return false;
     } finally {
       setIsSavingPackage(false);
     }
-  }, [packageType, selectedVenue, selectedClientService]);
+  }, [serviceType]);
 
   const editPackage = useCallback(async (locationKey, serviceKey, pkgId, updatedPkg) => {
     const accessToken = localStorage.getItem('access_token');
@@ -687,74 +618,42 @@ const LocationPackage = () => {
     setIsSavingPackage(true);
     setPackagesError('');
     try {
-      // Format price as string with 2 decimal places (e.g., "25000.00")
-      const priceValue = updatedPkg.price ?? 0;
-      const priceString = typeof priceValue === 'string' 
-        ? parseFloat(priceValue).toFixed(2) 
-        : parseFloat(priceValue).toFixed(2);
-      
-      // Get is_active from updatedPkg, or default to true if not provided
-      // When editing, the existing package should have is_active, otherwise default to true
       const isActive = updatedPkg.is_active !== undefined ? updatedPkg.is_active : true;
-      
       const registrationFees = Number(updatedPkg.registration_fees ?? updatedPkg.registration_fee) || 0;
 
-      // Payload format: name, price (string), is_active, period, belongs_to_type
       const payload = {
         name: updatedPkg.name ?? '',
         description: updatedPkg.description ?? updatedPkg.desc ?? '',
-        price: priceString,
+        price: money2(updatedPkg.price ?? 0),
         registration_fees: registrationFees,
         is_active: isActive,
         period: String(updatedPkg.period ?? 'DAILY').toUpperCase(),
         belongs_to_type: 'service',
       };
-      
-      const response = await axios.patch(`${baseUrl()}/booking/packages/${pkgId}/`, payload, {
+
+      const response = await axios.patch(`${baseUrl()}/api/billing/packages/${pkgId}/`, payload, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       const updated = response.data;
-      const normalized = {
-        id: updated.id ?? pkgId,
-        name: updated.name ?? updatedPkg.name ?? '',
-        price: updated.price != null ? (typeof updated.price === 'string' ? parseFloat(updated.price) : updated.price) : (updatedPkg.price ?? 0),
-        registration_fees:
-          updated.registration_fees != null
-            ? (typeof updated.registration_fees === 'string'
-                ? parseFloat(updated.registration_fees)
-                : updated.registration_fees)
-            : updated.registration_fee != null
-              ? (typeof updated.registration_fee === 'string'
-                  ? parseFloat(updated.registration_fee)
-                  : updated.registration_fee)
-              : Number(updatedPkg.registration_fees) || 0,
-        is_active: updated.is_active ?? updatedPkg.is_active,
-        period: updated.period ?? updatedPkg.period ?? 'DAILY',
-        package_type: updated.package_type ?? updatedPkg.package_type ?? 'OPD',
-        belong_to: updated.belong_to ?? updatedPkg.belong_to,
-        belongs_to_type: updated.belongs_to_type ?? (packageType === 'venue' ? 'venue' : 'service'),
-        desc: updated.description ?? updated.desc ?? updatedPkg.desc ?? '',
-        duration: updated.duration ?? updatedPkg.duration ?? updated.period ?? updatedPkg.period ?? '',
-      };
-      
-      if (packageType === 'venue') {
-        setVenuePackages((prev) => prev.map((p) => (p.id === pkgId ? normalized : p)));
-      } else if (packageType === 'client') {
-        setClientPackages((prev) => prev.map((p) => (p.id === pkgId ? normalized : p)));
-      } else {
-        setServicePackages((prev) => prev.map((p) => (p.id === pkgId ? normalized : p)));
-      }
+      const normalized = normalizePackageRow({
+        ...updatedPkg,
+        ...updated,
+        id: updated?.id ?? pkgId,
+        desc: updated?.description ?? updated?.desc ?? updatedPkg.desc ?? '',
+      });
+
+      setServicePackages((prev) => prev.map((p) => (p.id === pkgId ? normalized : p)));
       if (selectedPkg?.id === pkgId) setSelectedPkg(normalized);
       return true;
     } catch (err) {
       console.error('Error updating package:', err);
       const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to update package';
-      setPackagesError(msg);
+      setPackagesError(typeof msg === 'string' ? msg : 'Failed to update package');
       return false;
     } finally {
       setIsSavingPackage(false);
     }
-  }, [packageType, selectedVenue]);
+  }, [selectedPkg]);
 
   const deletePackage = useCallback(async (locationKey, serviceKey, pkgId) => {
     const accessToken = localStorage.getItem('access_token');
@@ -765,26 +664,19 @@ const LocationPackage = () => {
     setDeletingPackageId(pkgId);
     setPackagesError('');
     try {
-      await axios.delete(`${baseUrl()}/booking/packages/${pkgId}/`, {
+      await axios.delete(`${baseUrl()}/api/billing/packages/${pkgId}/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      
-      if (packageType === 'venue') {
-        setVenuePackages((prev) => prev.filter((p) => p.id !== pkgId));
-      } else if (packageType === 'client') {
-        setClientPackages((prev) => prev.filter((p) => p.id !== pkgId));
-      } else {
-        setServicePackages((prev) => prev.filter((p) => p.id !== pkgId));
-      }
+      setServicePackages((prev) => prev.filter((p) => p.id !== pkgId));
       if (selectedPkg?.id === pkgId) setSelectedPkg(null);
     } catch (err) {
       console.error('Error deleting package:', err);
       const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to delete package';
-      setPackagesError(msg);
+      setPackagesError(typeof msg === 'string' ? msg : 'Failed to delete package');
     } finally {
       setDeletingPackageId(null);
     }
-  }, [packageType]);
+  }, [selectedPkg]);
 
   if (!isVsreOwner) {
     return (
@@ -812,56 +704,15 @@ const LocationPackage = () => {
       `}</style>
 
       {/* Header */}
-      <div className="mb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex-1">
-          <h2 className="text-lg font-bold text-gray-800">Location & Package</h2>
-          <p className="text-sm text-gray-500 mt-0.5">Select a location and service, then add or manage packages</p>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <span className="text-sm font-medium text-gray-700 whitespace-nowrap">Package Type:</span>
-          <div className="inline-flex rounded-lg border border-gray-300 bg-white p-1 shadow-sm">
-            <button
-              type="button"
-              onClick={() => {
-                setPackageType('service')
-                setSelectedPkg(null)
-                setSelectedVenue('')
-                setVenuePackages([])
-                setSelectedClientService('')
-                setClientPackages([])
-              }}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${
-                packageType === 'service'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'text-gray-700 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-            >
-              Service Packages
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPackageType('venue')
-                setSelectedPkg(null)
-                setService('')
-                setSelectedClientService('')
-                setClientPackages([])
-              }}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-all duration-200 ${
-                packageType === 'venue'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'text-gray-700 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-            >
-              Venue Packages
-            </button>
-          </div>
-        </div>
+      <div className="mb-3">
+        <h2 className="text-lg font-bold text-gray-800">Location & Package</h2>
+        <p className="text-sm text-gray-500 mt-0.5">
+          Select a service type and service, then add or manage packages
+        </p>
       </div>
 
-      {/* Location Section - Show only when packageType is 'service' */}
-      {packageType === 'service' && (
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 mb-3">
+      {/* Service Type + Services (§16 live UI) */}
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 mb-3">
           <div className="mb-2">
             <label className="flex items-center gap-1.5 text-sm font-semibold text-gray-700 mb-1.5">
               <FiGrid className="w-4 h-4 text-indigo-600" />
@@ -902,7 +753,6 @@ const LocationPackage = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
               {serviceTypeServices.map((svc) => {
                 const isSelected = String(service) === String(svc.id);
-                const venueCount = Array.isArray(svc.venue) ? svc.venue.length : 0;
                 return (
                   <button
                     key={String(svc.id)}
@@ -917,7 +767,6 @@ const LocationPackage = () => {
                     <p className={`text-sm font-semibold ${isSelected ? 'text-indigo-700' : 'text-gray-800'}`}>
                       {svc.name}
                     </p>
-                    
                   </button>
                 );
               })}
@@ -925,92 +774,23 @@ const LocationPackage = () => {
           ) : (
             <p className="text-sm text-gray-500">No services available for selected service type.</p>
           )}
-        </div>
-      )}
+      </div>
 
-      {/* Venue Dropdown - Show only when packageType is 'venue' */}
-      {packageType === 'venue' && (
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 mb-3">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 mb-1.5">
-            <label className="flex items-center gap-1.5 text-sm font-semibold text-gray-700">
-              <FiMapPin className="w-4 h-4 text-indigo-600" />
-              Select Venue
-            </label>
-          </div>
-          {isLoadingVenues && (
-            <p className="text-sm text-gray-500 mb-1.5">Loading venues...</p>
-          )}
-          {venuesError && (
-            <p className="text-sm text-red-600 mb-1.5">{venuesError}</p>
-          )}
-          <select
-            value={selectedVenue}
-            onChange={(e) => handleVenueChange(e.target.value)}
-            disabled={isLoadingVenues}
-            className="w-full px-2.5 py-1.5 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white text-gray-900 disabled:opacity-60"
-          >
-            <option value="">Choose a venue...</option>
-            {venuesList.map((venue) => (
-              <option key={venue.id} value={venue.id}>
-                {venue.name} {venue.locality ? `(${venue.locality})` : ''}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      {/* Client-side services dropdown — service_type=CLIENT_SIDE */}
-      {packageType === 'client' && (
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3 mb-3">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 mb-1.5">
-            <label className="flex items-center gap-1.5 text-sm font-semibold text-gray-700">
-              <FiGrid className="w-4 h-4 text-indigo-600" />
-              Client services
-            </label>
-          </div>
-          {isLoadingClientServices && (
-            <p className="text-sm text-gray-500 mb-1.5">Loading client services...</p>
-          )}
-          {clientServicesError && (
-            <p className="text-sm text-red-600 mb-1.5">{clientServicesError}</p>
-          )}
-          <select
-            value={selectedClientService}
-            onChange={(e) => handleClientServiceChange(e.target.value)}
-            disabled={isLoadingClientServices}
-            className="w-full px-2.5 py-1.5 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white text-gray-900 disabled:opacity-60"
-          >
-            <option value="">Choose a client service...</option>
-            {clientServicesList.map((svc) => (
-              <option key={svc.id} value={String(svc.id)}>
-                {svc.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      {/* Packages */}
-      {((packageType === 'service' && service) || (packageType === 'venue' && selectedVenue) || (packageType === 'client' && selectedClientService)) && (
+      {/* Packages (Service) — venue/location UI is orphaned (§16.6) */}
+      {service && (
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 mb-2">
             <label className="flex items-center gap-1.5 text-sm font-semibold text-gray-700">
               <FiPackage className="w-4 h-4 text-teal-600" />
-              Packages{' '}
-              {packageType === 'venue' ? '(Venue)' : packageType === 'client' ? '(Client)' : '(Service)'}
+              Packages (Service)
             </label>
             <button
               type="button"
-              onClick={() => { 
-                setEditingItem(null); 
-                setShowPackageModal(true); 
+              onClick={() => {
+                setEditingItem(null);
+                setShowPackageModal(true);
               }}
-              disabled={
-                isSavingPackage
-                || (packageType === 'venue' && !selectedVenue)
-                || (packageType === 'service' && !service)
-                || (packageType === 'client' && !selectedClientService)
-              }
+              disabled={isSavingPackage || !service}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <FiPlus className="w-3.5 h-3.5" />
@@ -1037,8 +817,7 @@ const LocationPackage = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {packages.length === 0 ? (
                 <div className="text-center py-4 text-sm text-gray-500 bg-gray-50 rounded-xl border border-dashed border-gray-200">
-                  No packages available{' '}
-                  {packageType === 'venue' ? 'for this venue' : packageType === 'client' ? 'for this client service' : 'for this service'}.
+                  No packages available for this service.
                 </div>
               ) : (
                 packages.map((pkg) => {
@@ -1098,11 +877,7 @@ const LocationPackage = () => {
                           onClick={async (e) => {
                             e.stopPropagation();
                             if (!window.confirm('Delete this package?')) return;
-                            await deletePackage(
-                              '',
-                              packageType === 'venue' || packageType === 'client' ? '' : service,
-                              pkg.id
-                            );
+                            await deletePackage('', service, pkg.id);
                           }}
                           disabled={deletingPackageId === pkg.id}
                           className="p-1.5 rounded-md text-gray-500 hover:bg-red-50 hover:text-red-600 transition-colors disabled:opacity-50"
@@ -1157,22 +932,16 @@ const LocationPackage = () => {
         />
       )}
 
-      {showPackageModal
-        && ((packageType === 'service' && service)
-          || (packageType === 'venue' && selectedVenue)
-          || (packageType === 'client' && selectedClientService)) && (
+      {showPackageModal && service && (
         <PackageModal
           editing={editingItem}
           isSaving={isSavingPackage}
-          isClientPackages={packageType === 'client'}
           onSave={async (pkg) => {
-            const locKey = packageType === 'venue' || packageType === 'client' ? '' : location;
-            const svcKey = packageType === 'venue' || packageType === 'client' ? '' : service;
             if (editingItem) {
-              const ok = await editPackage(locKey, svcKey, editingItem.id, pkg);
+              const ok = await editPackage('', service, editingItem.id, pkg);
               if (ok) setShowPackageModal(false);
             } else {
-              const ok = await addPackage(locKey, svcKey, pkg);
+              const ok = await addPackage('', service, pkg);
               if (ok) setShowPackageModal(false);
             }
           }}
@@ -1359,15 +1128,15 @@ function ServiceModal({ editing, onSave, onClose }) {
   );
 }
 
-function PackageModal({ editing, onSave, onClose, isSaving, isClientPackages = false }) {
-  const [id, setId] = useState(editing?.id ?? `pkg-${Date.now()}`);
+function PackageModal({ editing, onSave, onClose, isSaving }) {
+  const [id] = useState(editing?.id ?? `pkg-${Date.now()}`);
   const [name, setName] = useState(editing?.name || '');
-  const [duration, setDuration] = useState(editing?.duration || '');
+  const [duration] = useState(editing?.duration || '');
   const [price, setPrice] = useState(editing?.price ?? '');
   const [registrationFee, setRegistrationFee] = useState(editing?.registration_fees ?? editing?.registration_fee ?? '');
   const [desc, setDesc] = useState(editing?.desc || editing?.description || '');
   const [period, setPeriod] = useState(String(editing?.period || editing?.package_type || 'DAILY').toUpperCase());
-  const [isActive, setIsActive] = useState(editing?.is_active !== undefined ? editing.is_active : true);
+  const [isActive] = useState(editing?.is_active !== undefined ? editing.is_active : true);
 
   const canSave = name && price !== '' && desc && period;
 
@@ -1378,11 +1147,11 @@ function PackageModal({ editing, onSave, onClose, isSaving, isClientPackages = f
       name,
       duration,
       price: price === '' ? '' : Number(price),
-      registration_fees: registrationFee === '' ? '' : Number(registrationFee),
+      registration_fees: registrationFee === '' ? 0 : Number(registrationFee),
       desc,
       description: desc,
       period,
-      belongs_to_type: isClientPackages ? 'service' : 'service',
+      belongs_to_type: 'service',
       is_active: isActive,
     });
   };

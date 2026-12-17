@@ -362,7 +362,7 @@ const InHouse = () => {
         options.search !== undefined ? String(options.search || '').trim() : null
       let apiUrl = url
       if (!apiUrl) {
-        const base = `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/`
+        const base = `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/`
         if (searchQ) {
           const built = new URL(base)
           built.searchParams.set('search', searchQ)
@@ -545,9 +545,9 @@ const InHouse = () => {
     setServiceError('')
     
     try {
-      // In House (Inpatient Care): /management/services/?venue={venueId} | In House OPD: /management/services/?venue__location={locationId}
+      // In House (Inpatient Care): /api/catalog/services/?venue={venueId} | In House OPD: /api/catalog/services/?venue__location={locationId}
       const param = isVenue ? 'venue' : 'venue__location'
-      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/management/services/?${param}=${locationOrVenueId}`
+      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?${param}=${locationOrVenueId}`
       const response = await axios.get(apiUrl, {
         headers: { Authorization: `Bearer ${accessToken}` },
       })
@@ -565,7 +565,7 @@ const InHouse = () => {
     }
   }, [])
 
-  // Load packages for venue (In House (Inpatient Care) path): GET /booking/packages/by_belongs_to/?entity=Venue&id={venueId}
+  // Load packages for venue (In House inpatient): by_belongs_to + packages list fallback
   const loadPackagesForVenue = useCallback(async (venueId) => {
     if (!venueId) return
     const accessToken = localStorage.getItem('access_token')
@@ -576,18 +576,26 @@ const InHouse = () => {
     setIsLoadingPackages(true)
     setPackagesError('')
     try {
-      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/packages/by_belongs_to/?entity=Venue&id=${encodeURIComponent(venueId)}`
-      const response = await axios.get(apiUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+      const { fetchPackagesByBelongsTo } = await import('../api/bookingApi')
+      const packagesData = await fetchPackagesByBelongsTo({
+        entity: 'Venue',
+        id: venueId,
+        packageType: 'IN_HOUSE',
       })
-      const packagesData = Array.isArray(response.data) ? response.data : (response.data?.results ?? [])
-      setPackagesList(packagesData)
+      setPackagesList(Array.isArray(packagesData) ? packagesData : [])
       lastPackagesFetchKeyRef.current = `venue:${venueId}`
     } catch (err) {
       console.error('Error fetching venue packages:', err)
-      const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to fetch packages'
-      setPackagesError(msg)
-      setPackagesList([])
+      const { friendlyPackagesError } = await import('../api/bookingApi')
+      const msg = friendlyPackagesError(err)
+      // Treat not-found as empty list so the request dialog can open
+      if (/no packages found/i.test(msg)) {
+        setPackagesError('')
+        setPackagesList([])
+      } else {
+        setPackagesError(msg)
+        setPackagesList([])
+      }
       lastPackagesFetchKeyRef.current = ''
     } finally {
       setIsLoadingPackages(false)
@@ -595,7 +603,7 @@ const InHouse = () => {
     }
   }, [])
 
-  // Load packages for selected service (entity=service only for both In House types)
+  // Load packages for selected service (OPD / service-bound path)
   const loadPackagesForService = useCallback(async (serviceId, serviceObj) => {
     if (!serviceId) {
       return
@@ -611,24 +619,36 @@ const InHouse = () => {
     setPackagesError('')
 
     try {
-      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/packages/by_belongs_to/?entity=service&id=${encodeURIComponent(serviceId)}`
-      const response = await axios.get(apiUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+      const packageType =
+        selectedLocationType === 'In House'
+          ? 'IN_HOUSE'
+          : selectedLocationType === 'Client Location'
+            ? 'OPD'
+            : serviceObj?.service_type || 'OPD'
+      const { fetchPackagesByBelongsTo } = await import('../api/bookingApi')
+      const packagesData = await fetchPackagesByBelongsTo({
+        entity: 'service',
+        id: serviceId,
+        packageType,
       })
-
-      const packagesData = Array.isArray(response.data) ? response.data : (response.data?.results ?? [])
-      setPackagesList(packagesData)
+      setPackagesList(Array.isArray(packagesData) ? packagesData : [])
       lastPackagesFetchKeyRef.current = `service:${serviceId}`
     } catch (err) {
       console.error('Error fetching packages:', err)
-      const msg = err.response?.data?.message ?? err.response?.data?.detail ?? err.message ?? 'Failed to fetch packages'
-      setPackagesError(msg)
-      setPackagesList([])
+      const { friendlyPackagesError } = await import('../api/bookingApi')
+      const msg = friendlyPackagesError(err)
+      if (/no packages found/i.test(msg)) {
+        setPackagesError('')
+        setPackagesList([])
+      } else {
+        setPackagesError(msg)
+        setPackagesList([])
+      }
       lastPackagesFetchKeyRef.current = ''
     } finally {
       setIsLoadingPackages(false)
     }
-  }, [])
+  }, [selectedLocationType])
 
   // Load services when Step 2 is active (In House OPD only; In House (Inpatient Care) uses venue packages, not services)
   useEffect(() => {
@@ -693,7 +713,10 @@ const InHouse = () => {
       setPackageRequestErrors({})
       return
     }
-    if (!selectedService || !selectedLocationId || isLoadingPackages || packagesError) {
+    const packagesReady =
+      (selectedLocationType === 'In House' && selectedLocationId) ||
+      (selectedService && selectedLocationId)
+    if (!packagesReady || isLoadingPackages || packagesError) {
       setShowNoPackageRequestModal(false)
       return
     }
@@ -702,7 +725,7 @@ const InHouse = () => {
     } else {
       setShowNoPackageRequestModal(false)
     }
-  }, [currentStep, selectedService, selectedLocationId, isLoadingPackages, packagesError, visiblePackages.length])
+  }, [currentStep, selectedLocationType, selectedService, selectedLocationId, isLoadingPackages, packagesError, visiblePackages.length])
 
   useEffect(() => {
     if (!showNoPackageRequestModal) return undefined
@@ -849,7 +872,7 @@ const InHouse = () => {
     }
 
     try {
-      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/location/?location_type=${apiLocationType}`
+      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/billing/locations/?location_type=${apiLocationType}`
       const response = await axios.get(apiUrl, {
         headers: {
           'Authorization': `Bearer ${accessToken}`
@@ -901,7 +924,7 @@ const InHouse = () => {
     setVenueError('')
     setVenues([])
     try {
-      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/public-venues/venue_dropdown/`
+      const apiUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/dropdown/`
       const response = await axios.get(apiUrl)
       const data = response.data
       const list = Array.isArray(data) ? data : (data?.results ?? [])
@@ -922,8 +945,8 @@ const InHouse = () => {
     const isInpatient = locationTypeForApi === 'In House'
     const serviceTypeParam = isInpatient ? 'IN_HOUSE' : 'OPD'
     const apiUrl = isInpatient
-      ? `${import.meta.env.VITE_BASEURL_CARE}/booking/public-services/service_dropdown/`
-      : `${import.meta.env.VITE_BASEURL_CARE}/management/services/service_dropdown/`
+      ? `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/public-services/service_dropdown/`
+      : `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/dropdown/`
 
     setIsLoadingServices(true)
     setServiceError('')
@@ -1086,7 +1109,7 @@ const InHouse = () => {
     setServiceAvailabilityError('')
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/availability/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/availability/`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           params: {
@@ -1596,7 +1619,7 @@ const InHouse = () => {
       }
       
       const response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/`,
         formData,
         {
           headers: {
@@ -1716,7 +1739,7 @@ const InHouse = () => {
       }
       
       const response = await axios.patch(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
         formData,
         {
           headers: {
@@ -1755,7 +1778,7 @@ const InHouse = () => {
 
     try {
       const response = await axios.delete(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
         {
           headers: {
             'Authorization': `Bearer ${accessToken}`
@@ -1787,7 +1810,7 @@ const InHouse = () => {
     formData.append('id_proof', idProof || '')
     formData.append('id_proof_number', idProofNumber || '')
     const response = await axios.patch(
-      `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/${patientId}/`,
+      `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/${patientId}/`,
       formData,
       {
         headers: {
@@ -2422,7 +2445,7 @@ const InHouse = () => {
     setCurrentStep(3)
     setIsLocalityDropdownOpen(false)
     try {
-      await loadPackagesForVenue(venue.id) // In House (Inpatient Care): /booking/packages/by_belongs_to/?entity=Venue&id={venueId}
+      await loadPackagesForVenue(venue.id) // In House (Inpatient Care): /api/billing/packages/by_belongs_to/?entity=Venue&id={venueId}
     } catch (err) {
       console.error('handleVenueSelect: Error loading venue packages', err)
     }
@@ -2492,7 +2515,7 @@ const InHouse = () => {
 
     try {
       setIsSubmittingPackageRequest(true)
-      await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/booking/contact-bookings/`, {
+      await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/api/billing/contact-bookings/`, {
         patient: Number(patientId),
         address: fallbackAddress,
         service: Number(serviceId),
@@ -2984,22 +3007,14 @@ const InHouse = () => {
     setIsSubmittingUpfrontPayment(true)
     setUpfrontPaymentError('')
     try {
-      await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/payments/upfront-payment/`,
-        {
-          primary_order_id: Number(upfrontPaymentOrderId),
-          amount: amount.toFixed(2),
-          method: upfrontPaymentForm.method,
-          reference: String(upfrontPaymentForm.reference || 'upfront-payment').trim() || 'upfront-payment',
-          paid_date: upfrontPaymentForm.paidDate,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-        }
-      )
+      const { submitUpfrontPayment } = await import('../api/bookingApi')
+      await submitUpfrontPayment({
+        primary_order_id: Number(upfrontPaymentOrderId),
+        amount: amount.toFixed(2),
+        method: upfrontPaymentForm.method,
+        reference: String(upfrontPaymentForm.reference || 'upfront-payment').trim() || 'upfront-payment',
+        paid_date: upfrontPaymentForm.paidDate,
+      })
       setShowUpfrontPaymentModal(false)
       setUpfrontPaymentOrderId(null)
       showAlert('Booking and upfront payment recorded successfully.', 'success')
@@ -3146,7 +3161,7 @@ const InHouse = () => {
     let response = null
     try {
       response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/bookings/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/bookings/`,
         bookingPayload,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       )
@@ -3880,8 +3895,9 @@ const InHouse = () => {
                       </div>
                     )}
                     
-                    {/* Packages Section — In House (Inpatient Care): when venue selected; OPD: when service selected */}
-                    {selectedService && selectedLocationId && (
+                    {/* Packages Section — Inpatient: venue selected; OPD: service + location */}
+                    {((selectedLocationType === 'In House' && selectedLocationId) ||
+                      (selectedService && selectedLocationId)) && (
                       <div className="mt-4 bg-white rounded-xl shadow-sm border border-gray-200 p-4">
                         <h4 className="text-base font-semibold text-gray-700 mb-3">
                           Available Packages
@@ -3902,7 +3918,12 @@ const InHouse = () => {
                           <div className="bg-red-50 border border-red-200 rounded-lg p-3">
                             <p className="text-sm text-red-600">{packagesError}</p>
                             <button
+                              type="button"
                               onClick={() => {
+                                if (selectedLocationType === 'In House' && selectedLocationId) {
+                                  loadPackagesForVenue(selectedLocationId)
+                                  return
+                                }
                                 if (selectedService) {
                                   const serviceObj = servicesList.find(s => String(s.id) === String(selectedService))
                                   loadPackagesForService(selectedService, serviceObj)
@@ -3995,10 +4016,15 @@ const InHouse = () => {
                       </div>
                     )}
                     
-                    {/* Continue Button - Show when package is selected (In House (Inpatient Care): venue+package; OPD: service+package) */}
-                    {!isLoadingPackages && !packagesError && selectedPackage && selectedService && selectedLocationId && (
+                    {/* Continue — inpatient: venue+package; OPD: service+package */}
+                    {!isLoadingPackages &&
+                      !packagesError &&
+                      selectedPackage &&
+                      selectedLocationId &&
+                      (selectedLocationType === 'In House' || selectedService) && (
                       <div className="flex justify-end mt-4">
                         <button
+                          type="button"
                           onClick={() => {
                             if (selectedPackage) {
                               setCurrentStep(4)

@@ -5,6 +5,8 @@ import { FiX } from 'react-icons/fi'
 
 export const OPEN_BOOK_CARE_EVENT = 'book-care:open'
 
+const BRAND_NAME = 'Vaishnavi Medicare'
+
 export const openBookCare = () => {
   window.dispatchEvent(new CustomEvent(OPEN_BOOK_CARE_EVENT))
 }
@@ -72,25 +74,25 @@ const BookCareModal = () => {
     return !!(accessToken || user)
   }
 
-  const go = (path, state) => {
+  const go = (path, bookingState) => {
     close()
     if (!isAuthenticated()) {
-      navigate('/login')
+      navigate('/login', { state: { from: path, bookingState } })
       return
     }
-    navigate(path, { state })
+    navigate(path, { state: bookingState })
   }
 
   if (!open || typeof document === 'undefined') return null
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[200] flex items-end justify-center p-0 sm:items-center sm:p-4"
+      className="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-4"
       role="presentation"
     >
       <button
         type="button"
-        className="absolute inset-0 bg-black/50 transition-opacity duration-200"
+        className="absolute inset-0 bg-black/40 transition-opacity duration-200"
         aria-label="Close book care dialog"
         onClick={close}
       />
@@ -99,10 +101,10 @@ const BookCareModal = () => {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="relative z-10 w-full max-w-md overflow-hidden rounded-t-2xl border border-slate-200 bg-white shadow-md motion-safe:animate-[fadeScaleIn_0.22s_ease-out] sm:rounded-2xl"
+        className="relative z-10 w-full max-w-lg overflow-hidden rounded-t-2xl border border-slate-200 bg-white shadow-xl motion-safe:animate-[fadeScaleIn_0.22s_ease-out] sm:rounded-2xl"
       >
         <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900 sm:text-lg">
+          <h2 id={titleId} className="text-lg font-bold text-slate-900">
             Book care
           </h2>
           <button
@@ -122,17 +124,17 @@ const BookCareModal = () => {
             <button
               type="button"
               onClick={() => go('/in-house', { locationType: 'In House' })}
-              className="block w-full rounded-xl border border-slate-200 bg-white p-3.5 text-left transition-colors duration-150 hover:border-teal-500 hover:bg-teal-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 active:scale-[0.99] group"
+              className="group block w-full rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors duration-150 hover:border-teal-500 hover:bg-teal-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 active:scale-[0.99]"
             >
               <h3 className="text-base font-semibold text-slate-900 group-hover:text-teal-700">
-                At Vaishnavi Medicare premises
+                At {BRAND_NAME} premises
               </h3>
               <p className="mt-0.5 text-sm text-slate-600">In-facility nursing and assisted living</p>
             </button>
             <button
               type="button"
               onClick={() => go('/senior-care', { locationType: 'Client Location' })}
-              className="block w-full rounded-xl border border-slate-200 bg-white p-3.5 text-left transition-colors duration-150 hover:border-teal-500 hover:bg-teal-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 active:scale-[0.99] group"
+              className="group block w-full rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors duration-150 hover:border-teal-500 hover:bg-teal-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 active:scale-[0.99]"
             >
               <h3 className="text-base font-semibold text-slate-900 group-hover:text-teal-700">
                 At your location

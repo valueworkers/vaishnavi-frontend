@@ -72,6 +72,21 @@ const getPrimaryServiceLabel = (order) => {
   return label || 'Not selected'
 }
 
+/** Coerce API location/venue blobs (e.g. `{ address }`) to a safe string for JSX. */
+const asDisplayText = (value) => {
+  if (value == null || value === '') return ''
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (typeof value === 'object') {
+    if (typeof value.name === 'string' && value.name.trim()) return value.name
+    if (typeof value.address === 'string' && value.address.trim()) return value.address
+    if (typeof value.label === 'string' && value.label.trim()) return value.label
+    if (typeof value.locality === 'string' && value.locality.trim()) return value.locality
+  }
+  return ''
+}
+
 const resolveLobbyRequestUrl = (href) => {
   if (!href) return null
   const s = String(href)
@@ -83,7 +98,7 @@ const resolveLobbyRequestUrl = (href) => {
 
 const buildLobbyUrlWithStatus = (baseUrl, status) => {
   const normalizedBase = String(baseUrl || '').replace(/\/$/, '')
-  const url = new URL(`${normalizedBase}/booking/lobby/`)
+  const url = new URL(`${normalizedBase}/api/billing/lobby/`)
   if (status && status !== 'ALL') {
     url.searchParams.set('status', status)
   }
@@ -104,9 +119,19 @@ const MAIN_TABLE_COLUMNS = [
   { id: 'patientMobile', label: 'Patient mobile' },
   { id: 'serviceSelected', label: 'Service selected' },
   { id: 'packageSelected', label: 'Package selected' },
+  { id: 'venue', label: 'Venue' },
+  { id: 'locality', label: 'Locality' },
   { id: 'startDate', label: 'Start date' },
   { id: 'endDate', label: 'End date' },
   { id: 'actions', label: 'Actions' },
+]
+
+const LOBBY_STATUS_FILTERS = [
+  { value: '', label: 'All' },
+  { value: 'LOBBY', label: 'Lobby' },
+  { value: 'HOLD', label: 'Hold' },
+  { value: 'APPROVED', label: 'Approved' },
+  { value: 'REJECTED', label: 'Rejected' },
 ]
 
 const SECONDARY_TABLE_COLUMNS = [
@@ -289,7 +314,7 @@ const LobbyPending = () => {
     try {
       const token = localStorage.getItem('access_token')
       const { data } = await axios.get(
-        `${baseUrl}/booking/secondary-bookings/?primary_order=${encodeURIComponent(primaryOrderId)}`,
+        `${baseUrl}/api/billing/secondary-bookings/?primary_order=${encodeURIComponent(primaryOrderId)}`,
         {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         }
@@ -322,7 +347,7 @@ const LobbyPending = () => {
 
   const submitBulkAction = async ({ orderId, action, ids, reason = '' }) => {
     const baseUrl = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
-    const actionUrl = `${baseUrl}/booking/lobby/${orderId}/bulk-action/`
+    const actionUrl = `${baseUrl}/api/billing/lobby/${orderId}/bulk-action/`
     setActionLoadingByOrder((prev) => ({ ...prev, [orderId]: action }))
     setError('')
 
@@ -337,7 +362,7 @@ const LobbyPending = () => {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       })
 
-      const reloadUrl = currentPageUrl || `${baseUrl}/booking/lobby/`
+      const reloadUrl = currentPageUrl || `${baseUrl}/api/billing/lobby/`
       await fetchLobbyPage(reloadUrl)
     } catch (apiError) {
       const message =
@@ -451,20 +476,25 @@ const LobbyPending = () => {
 
         {activeView !== 'PACKAGE_ENQUIRE' && (
           <div className="flex items-center justify-end gap-2">
-            {selectedStatusFilter && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedStatusFilter('')
+            <label className="inline-flex items-center gap-1 text-xs font-medium text-slate-600">
+              <span>Status</span>
+              <select
+                value={selectedStatusFilter || ''}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setSelectedStatusFilter(next)
                   const baseUrl = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
-                  fetchLobbyPage(buildLobbyUrlWithStatus(baseUrl, ''))
+                  fetchLobbyPage(buildLobbyUrlWithStatus(baseUrl, next))
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-700 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               >
-                <span>Status: {selectedStatusFilter.charAt(0) + selectedStatusFilter.slice(1).toLowerCase()}</span>
-                <span aria-hidden>×</span>
-              </button>
-            )}
+                {LOBBY_STATUS_FILTERS.map((opt) => (
+                  <option key={opt.value || 'all'} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <div className="relative" ref={columnChooserRef}>
               <button
                 type="button"
@@ -608,6 +638,27 @@ const LobbyPending = () => {
                         if (colId === 'patientMobile') return <td key={colId} className="px-2 py-1 text-slate-700 whitespace-nowrap">{order.patient?.mobile || order.patient?.phone || '-'}</td>
                         if (colId === 'serviceSelected') return <td key={colId} className="px-2 py-1 text-slate-700 whitespace-nowrap">{getPrimaryServiceLabel(order)}</td>
                         if (colId === 'packageSelected') return <td key={colId} className="px-2 py-1 text-slate-700 whitespace-nowrap">{order.package_name || 'Not selected'}</td>
+                        if (colId === 'venue') {
+                          return (
+                            <td key={colId} className="px-2 py-1 text-slate-700 whitespace-nowrap">
+                              {asDisplayText(order.venue_name) ||
+                                asDisplayText(order.venue?.name) ||
+                                asDisplayText(order.venue) ||
+                                asDisplayText(order.location_name) ||
+                                '-'}
+                            </td>
+                          )
+                        }
+                        if (colId === 'locality') {
+                          return (
+                            <td key={colId} className="px-2 py-1 text-slate-700 whitespace-nowrap">
+                              {asDisplayText(order.location_locality) ||
+                                asDisplayText(order.locality) ||
+                                asDisplayText(order.booking_locality) ||
+                                '-'}
+                            </td>
+                          )
+                        }
                         if (colId === 'startDate') return <td key={colId} className="px-2 py-1 whitespace-nowrap">{formatDateOnly(order.start_datetime)}</td>
                         if (colId === 'endDate') return <td key={colId} className="px-2 py-1 whitespace-nowrap">{formatDateOnly(order.end_datetime)}</td>
                         if (colId === 'actions') {
@@ -785,9 +836,9 @@ const LobbyPending = () => {
                                         if (colId === 'location') {
                                           return (
                                             <td key={colId} className="px-2 py-1">
-                                              {secondary.location_locality ||
-                                                order.client_address ||
-                                                order.venue_name ||
+                                              {asDisplayText(secondary.location_locality) ||
+                                                asDisplayText(order.client_address) ||
+                                                asDisplayText(order.venue_name) ||
                                                 '-'}
                                             </td>
                                           )
@@ -830,11 +881,11 @@ const LobbyPending = () => {
                                             if (colId === 'location') {
                                               return (
                                                 <td key={colId} className="px-2 py-1">
-                                                  {tertiary.location_locality ||
-                                                    tertiary.client_address ||
-                                                    secondary.location_locality ||
-                                                    order.client_address ||
-                                                    order.venue_name ||
+                                                  {asDisplayText(tertiary.location_locality) ||
+                                                    asDisplayText(tertiary.client_address) ||
+                                                    asDisplayText(secondary.location_locality) ||
+                                                    asDisplayText(order.client_address) ||
+                                                    asDisplayText(order.venue_name) ||
                                                     '-'}
                                                 </td>
                                               )

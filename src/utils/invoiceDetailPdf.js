@@ -82,7 +82,7 @@ const formatDateTime = (iso) => {
 }
 
 /**
- * Opens a print-ready invoice PDF for a single invoice detail (GET /booking/invoices/:id/).
+ * Opens a print-ready invoice PDF for a single invoice detail (GET /api/billing/invoices/:id/).
  * @param {object} invoice — API response body
  * @returns {boolean} false if popup blocked
  */

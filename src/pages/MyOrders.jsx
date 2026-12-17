@@ -54,7 +54,7 @@ const MyOrders = () => {
         return
       }
 
-      const apiUrl = url ? resolveApiUrl(url) || url : `${baseUrl()}/booking/bookings/`
+      const apiUrl = url ? resolveApiUrl(url) || url : `${baseUrl()}/api/billing/bookings/`
       const response = await axios.get(apiUrl, {
         headers: {
           Authorization: `Bearer ${accessToken}`,

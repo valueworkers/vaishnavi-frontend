@@ -33,6 +33,21 @@ const extractVenues = (payload) => {
   return []
 }
 
+/** Coerce API blobs like `{ address }` to a safe JSX string. */
+const asDisplayText = (value) => {
+  if (value == null || value === '') return ''
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (typeof value === 'object') {
+    if (typeof value.name === 'string' && value.name.trim()) return value.name
+    if (typeof value.address === 'string' && value.address.trim()) return value.address
+    if (typeof value.label === 'string' && value.label.trim()) return value.label
+    if (typeof value.locality === 'string' && value.locality.trim()) return value.locality
+  }
+  return ''
+}
+
 const resolveRequestUrl = (href, base) => {
   if (!href) return null
   const raw = String(href)
@@ -237,7 +252,7 @@ const PackageEnquire = () => {
     setError('')
     try {
       const token = localStorage.getItem('access_token')
-      const targetUrl = requestUrl || `${baseUrl}/booking/contact-bookings/`
+      const targetUrl = requestUrl || `${baseUrl}/api/billing/contact-bookings/`
       const response = await axios.get(targetUrl, {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       })
@@ -385,7 +400,7 @@ const PackageEnquire = () => {
     try {
       const token = localStorage.getItem('access_token')
       const response = await axios.get(
-        `${baseUrl}/booking/packages/by_belongs_to/?id=${serviceId}&entity=service`,
+        `${baseUrl}/api/billing/packages/by_belongs_to/?id=${serviceId}&entity=service`,
         {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         }
@@ -426,7 +441,7 @@ const PackageEnquire = () => {
     setVenueError('')
     try {
       const token = localStorage.getItem('access_token')
-      const response = await axios.get(`${baseUrl}/management/services/${serviceId}/venues/`, {
+      const response = await axios.get(`${baseUrl}/api/catalog/venues/`, {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       })
       const venues = extractVenues(response.data)
@@ -435,12 +450,8 @@ const PackageEnquire = () => {
         ...prev,
         selectedVenueId: venues[0]?.id ? String(venues[0].id) : '',
       }))
-    } catch (apiError) {
-      const message =
-        apiError.response?.data?.detail ||
-        apiError.response?.data?.message ||
-        'Unable to fetch venues for this service.'
-      setVenueError(message)
+    } catch {
+      setVenueError('Could not load venues. Please try again.')
       setServiceVenues([])
       setBookingForm((prev) => ({ ...prev, selectedVenueId: '' }))
     } finally {
@@ -509,7 +520,7 @@ const PackageEnquire = () => {
     setDeletingContactBookingId(contactBookingId)
     setError('')
     try {
-      await axios.delete(`${baseUrl}/booking/contact-bookings/${contactBookingId}/`, {
+      await axios.delete(`${baseUrl}/api/billing/contact-bookings/${contactBookingId}/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       })
       if (selectedBooking && resolveContactBookingId(selectedBooking) === contactBookingId) {
@@ -651,7 +662,7 @@ const PackageEnquire = () => {
 
     setIsSubmittingBooking(true)
     try {
-      await axios.post(`${baseUrl}/booking/bookings/`, payload, {
+      await axios.post(`${baseUrl}/api/billing/bookings/`, payload, {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
@@ -659,7 +670,7 @@ const PackageEnquire = () => {
       })
 
       if (contactBookingId) {
-        await axios.delete(`${baseUrl}/booking/contact-bookings/${contactBookingId}/`, {
+        await axios.delete(`${baseUrl}/api/billing/contact-bookings/${contactBookingId}/`, {
           headers: { Authorization: `Bearer ${accessToken}` },
         })
       }
@@ -709,7 +720,7 @@ const PackageEnquire = () => {
         period: createPackageForm.period,
         belongs_to_type: 'service',
       }
-      await axios.post(`${baseUrl}/booking/packages/`, payload, {
+      await axios.post(`${baseUrl}/api/billing/packages/`, payload, {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       })
       await fetchPackagesByService(serviceId)
@@ -766,7 +777,9 @@ const PackageEnquire = () => {
                   <td className="px-2 py-1 font-medium text-slate-800 whitespace-nowrap">{booking.patient_name || '-'}</td>
                   <td className="px-2 py-1 whitespace-nowrap">{booking.service_name || booking.service?.name || booking.service || '-'}</td>
                   <td className="px-2 py-1 whitespace-nowrap">{booking.mobile_number || '-'}</td>
-                  <td className="px-2 py-1">{booking.address || booking.location || '-'}</td>
+                  <td className="px-2 py-1">
+                    {asDisplayText(booking.address) || asDisplayText(booking.location) || '-'}
+                  </td>
                   <td className="px-2 py-1 whitespace-nowrap">{formatDateOnly(booking.start_date)}</td>
                   <td className="px-2 py-1 whitespace-nowrap">{formatDateOnly(booking.end_date)}</td>
                   <td className="px-2 py-1">{booking.description || '-'}</td>
@@ -934,8 +947,8 @@ const PackageEnquire = () => {
                     </option>
                     {serviceVenues.map((venue) => (
                       <option key={venue.id} value={venue.id}>
-                        {venue.name || `Venue ${venue.id}`}
-                        {venue.locality ? ` - ${venue.locality}` : ''}
+                        {asDisplayText(venue.name) || `Venue ${venue.id}`}
+                        {asDisplayText(venue.locality) ? ` - ${asDisplayText(venue.locality)}` : ''}
                       </option>
                     ))}
                   </select>

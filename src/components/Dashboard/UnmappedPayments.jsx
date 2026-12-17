@@ -425,7 +425,7 @@ const UnmappedPayments = () => {
     patientSearchRequestSeqRef.current = requestSeq
     setIsPatientDropdownLoading(true)
     try {
-      const response = await axios.get(`${baseUrl()}/booking/patients/patient_dropdown/`, {
+      const response = await axios.get(`${baseUrl()}/api/billing/patients/patient_dropdown/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
         params: trimmedSearch ? { search: trimmedSearch } : undefined,
         signal: controller.signal,
@@ -475,7 +475,7 @@ const UnmappedPayments = () => {
       const selectedPatientId = String(patientId || '').trim()
       if (trimmedSearch) params.search = trimmedSearch
       if (selectedPatientId) params.patient = selectedPatientId
-      const response = await axios.get(`${baseUrl()}/booking/invoices/dropdown/`, {
+      const response = await axios.get(`${baseUrl()}/api/billing/invoices/dropdown/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
         params: Object.keys(params).length ? params : undefined,
       })
@@ -607,7 +607,7 @@ const UnmappedPayments = () => {
     try {
       let url = requestUrl
         ? normalizePageUrl(requestUrl)
-        : `${baseUrl()}/booking/payments/unmapped-payments/`
+        : `${baseUrl()}/api/billing/payments/unmapped-payments/`
       const config = { headers: { Authorization: `Bearer ${accessToken}` } }
       const queryParams = params && typeof params === 'object' ? params : {}
 
@@ -882,7 +882,7 @@ const UnmappedPayments = () => {
         throw new Error('Authorization token missing. Please log in again.')
       }
 
-      await axios.patch(`${baseUrl()}/booking/payments/bulk-map-payments/`, mappings, {
+      await axios.patch(`${baseUrl()}/api/billing/payments/bulk-map-payments/`, mappings, {
         headers: { Authorization: `Bearer ${accessToken}` },
       })
 

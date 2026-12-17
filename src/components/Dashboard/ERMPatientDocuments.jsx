@@ -529,12 +529,25 @@ const DocumentViewModal = ({ doc, onClose }) => {
   );
 };
 
-const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }) => {
+const ERMPatientDocuments = ({
+  patientLabel,
+  patientPk,
+  globalTitleSearch = '',
+  listFilters = null,
+  hideListFilters = false,
+  onSearchLoadingChange,
+}) => {
   const dispatch = useDispatch();
   const pk = patientPk != null && patientPk !== '' ? String(patientPk) : '';
-  const titleSearchTerm = String(globalTitleSearch ?? '').trim();
-  /** Cross-patient title search only when no patient is selected. */
-  const globalSearch = Boolean(titleSearchTerm) && !pk;
+  const titleSearchTerm = String(
+    listFilters?.title ?? globalTitleSearch ?? ''
+  ).trim();
+  const fromFilter = String(listFilters?.from ?? '').trim();
+  const toFilter = String(listFilters?.to ?? '').trim();
+  const sizeFilter = listFilters?.size ?? '20';
+  /** Cross-patient search when filters applied and no patient folder. */
+  const globalSearch =
+    Boolean(listFilters || titleSearchTerm || fromFilter || toFilter) && !pk;
   const docPatientId = (doc) => {
     const fromDoc = doc?.patient != null && doc?.patient !== '' ? String(doc.patient) : '';
     return fromDoc || pk;
@@ -552,6 +565,9 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
     previous: null,
   });
   const [loadingDocs, setLoadingDocs] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [pendingBulkDelete, setPendingBulkDelete] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
   const [docName, setDocName] = useState('');
   const [remarks, setRemarks] = useState('');
@@ -574,23 +590,32 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
   const editFileInputRef = useRef(null);
   const editEntriesRef = useRef([]);
 
+  const pageSizeForLoad = globalSearch
+    ? sizeFilter === 'All'
+      ? 'all'
+      : Number(sizeFilter) || 20
+    : PATIENT_DOCUMENTS_PAGE_SIZE;
+
   const loadApiDocuments = useCallback(
     async (opts = 1) => {
       if (!globalSearch && !pk) return;
       const page = typeof opts === 'number' ? opts : opts?.page ?? 1;
       const pageUrl = typeof opts === 'object' && opts?.url ? opts.url : undefined;
-      const titleFilter = globalSearch ? titleSearchTerm : '';
       setLoadingDocs(true);
+      onSearchLoadingChange?.(true);
       setLocalError('');
       dispatch(setErmError(null));
       try {
         const data = await fetchPatientDocuments(globalSearch ? null : pk, {
           page,
-          pageSize: PATIENT_DOCUMENTS_PAGE_SIZE,
+          pageSize: pageSizeForLoad,
           url: pageUrl,
-          titleSearch: titleFilter,
+          titleSearch: globalSearch ? titleSearchTerm : '',
+          from: globalSearch ? fromFilter : undefined,
+          to: globalSearch ? toFilter : undefined,
         });
         setApiDocuments(data.results);
+        setSelectedIds(new Set());
         setDocPagination({
           count: data.count,
           total_pages: data.total_pages,
@@ -600,6 +625,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
         });
       } catch (e) {
         setApiDocuments([]);
+        setSelectedIds(new Set());
         setDocPagination({
           count: 0,
           total_pages: 1,
@@ -616,9 +642,19 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
         dispatch(setErmError(msg));
       } finally {
         setLoadingDocs(false);
+        onSearchLoadingChange?.(false);
       }
     },
-    [pk, dispatch, globalSearch, globalTitleSearch]
+    [
+      pk,
+      dispatch,
+      globalSearch,
+      titleSearchTerm,
+      fromFilter,
+      toFilter,
+      pageSizeForLoad,
+      onSearchLoadingChange,
+    ]
   );
 
   useEffect(() => {
@@ -640,6 +676,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
     setEditStatusMessage('');
     editEntriesRef.current = [];
     setApiDocuments([]);
+    setSelectedIds(new Set());
     setDocPagination({
       count: 0,
       total_pages: 1,
@@ -652,7 +689,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
   useEffect(() => {
     if (!globalSearch && !pk) return;
     loadApiDocuments(1);
-  }, [pk, globalSearch, globalTitleSearch, loadApiDocuments]);
+  }, [pk, globalSearch, titleSearchTerm, fromFilter, toFilter, sizeFilter, loadApiDocuments]);
 
   useEffect(() => {
     if (!pendingDeleteDoc) return undefined;
@@ -1066,30 +1103,100 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
     [apiDocuments]
   );
 
+  const allPageSelected =
+    sortedDocs.length > 0 && sortedDocs.every((d) => selectedIds.has(String(d.id)));
+  const somePageSelected =
+    sortedDocs.some((d) => selectedIds.has(String(d.id))) && !allPageSelected;
+  const selectedCount = selectedIds.size;
+
+  const toggleSelectAll = () => {
+    if (allPageSelected) {
+      setSelectedIds(new Set());
+      return;
+    }
+    setSelectedIds(new Set(sortedDocs.map((d) => String(d.id))));
+  };
+
+  const toggleSelectOne = (id) => {
+    const key = String(id);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const confirmBulkDelete = async () => {
+    if (!selectedCount || bulkDeleting) return;
+    setBulkDeleting(true);
+    setLocalError('');
+    const ids = [...selectedIds];
+    try {
+      for (const id of ids) {
+        const doc = sortedDocs.find((d) => String(d.id) === id) || apiDocuments.find((d) => String(d.id) === id);
+        const patientId = docPatientId(doc);
+        if (!patientId || !id) continue;
+        await deletePatientDocumentFromApi(patientId, id);
+      }
+      setPendingBulkDelete(false);
+      setSelectedIds(new Set());
+      await loadApiDocuments(1);
+    } catch (e) {
+      const msg =
+        e?.response?.data?.detail ||
+        e?.response?.data?.message ||
+        e?.message ||
+        'Could not delete selected documents.';
+      setLocalError(msg);
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const displayError = localError || storeError;
+  const resultsLabel =
+    docPagination.count > 0 ? `${docPagination.count} results` : 'Results';
 
   return (
     <section className="rounded-md border border-gray-200 bg-white px-2 py-2 shadow-sm space-y-2">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="text-sm font-bold text-gray-900">
-            {globalSearch ? 'Document search results' : 'Patient documents'}
+            {globalSearch ? resultsLabel : 'Documents'}
+            {!globalSearch && docPagination.count > 0 ? (
+              <span className="ml-1 font-semibold text-slate-500">{`{${docPagination.count}}`}</span>
+            ) : null}
           </h2>
-          <p className="text-xs text-gray-600 mt-0.5">
-            {globalSearch ? (
-              <>
-                All patients · title contains &quot;{globalTitleSearch}&quot;
-                {docPagination.count > 0 ? ` · ${docPagination.count}` : ''}
-              </>
-            ) : (
-              <>
-                Documents for <span className="font-semibold text-indigo-800">{patientLabel}</span>
-                {docPagination.count > 0 ? ` · ${docPagination.count}` : ''}
-              </>
-            )}
-          </p>
+          {globalSearch ? (
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={allPageSelected}
+                ref={(el) => {
+                  if (el) el.indeterminate = somePageSelected;
+                }}
+                onChange={toggleSelectAll}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              All on page
+              {selectedCount > 0 ? (
+                <span className="text-slate-500">· {selectedCount}</span>
+              ) : null}
+            </label>
+          ) : null}
         </div>
         <div className="flex flex-wrap gap-2">
+          {globalSearch && selectedCount > 0 ? (
+            <button
+              type="button"
+              disabled={bulkDeleting}
+              onClick={() => setPendingBulkDelete(true)}
+              className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+            >
+              Delete ({selectedCount})
+            </button>
+          ) : null}
           <button
             type="button"
             disabled={loadingDocs}
@@ -1098,24 +1205,17 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
           >
             {loadingDocs ? 'Loading…' : 'Refresh'}
           </button>
-          {!showUpload && pk && (
+          {!showUpload && pk ? (
             <button
               type="button"
               onClick={() => setShowUpload(true)}
               className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
             >
-              + Upload document
+              Upload
             </button>
-          )}
+          ) : null}
         </div>
       </div>
-
-      {globalSearch && !pk ? (
-        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-100 rounded-md px-2 py-1.5">
-          Select a patient to upload new documents. You can view, download, edit, and delete from search
-          results below.
-        </p>
-      ) : null}
 
       {displayError && (
         <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-md px-2 py-1.5">
@@ -1272,37 +1372,44 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
             : 'No documents for this patient yet.'}
         </p>
       ) : (
-        <ul className="space-y-2">
+        <ul className="divide-y divide-slate-100 rounded-md border border-slate-200">
           {sortedDocs.map((doc) => {
             const pages = getDocPages(doc);
             const thumb =
               pages.find((p) => fileKind(p) === 'image') ||
               pages.find((p) => fileKind(p) === 'video');
+            const selected = selectedIds.has(String(doc.id));
+            const metaBits = [];
+            if (globalSearch && (doc.patientName || doc.patient)) {
+              metaBits.push(
+                `${doc.patientName || 'Patient'}${doc.patient != null ? ` · ID ${doc.patient}` : ''}`
+              );
+            }
+            if (doc.remarks) metaBits.push(doc.remarks);
+            if (doc.uploadedByName) metaBits.push(`by ${doc.uploadedByName}`);
+            if (doc.createdAt) metaBits.push(formatWhen(doc.createdAt));
+            if (pages[0]) metaBits.push(kindLabel(pages[0]));
             return (
               <li
                 key={doc.id}
-                className="rounded-md border border-gray-200 bg-gray-50/50 p-2 flex flex-wrap gap-2 justify-between"
+                className={`flex flex-wrap gap-2 justify-between p-2 ${
+                  selected ? 'bg-indigo-50' : 'bg-white'
+                }`}
               >
+                {globalSearch ? (
+                  <label className="flex shrink-0 items-start pt-1">
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={() => toggleSelectOne(doc.id)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      aria-label={`Select ${doc.title}`}
+                    />
+                  </label>
+                ) : null}
                 <div className="min-w-0 flex-1">
-                  <p className="font-semibold text-sm text-gray-900">{doc.title}</p>
-                  {globalSearch && doc.patient != null && doc.patient !== '' ? (
-                    <p className="text-[11px] font-medium text-indigo-800 mt-0.5">
-                      Patient ID: {doc.patient}
-                    </p>
-                  ) : null}
-                  {doc.remarks ? (
-                    <p className="text-[11px] text-slate-600 mt-0.5">{doc.remarks}</p>
-                  ) : null}
-                  <p className="text-[10px] text-gray-500 mt-0.5">
-                    {doc.uploadedByName ? (
-                      <span>
-                        Uploaded by <span className="font-medium text-slate-700">{doc.uploadedByName}</span>
-                        {' · '}
-                      </span>
-                    ) : null}
-                    {formatWhen(doc.createdAt)}
-                    {pages[0] ? ` · ${kindLabel(pages[0])}` : ''}
-                  </p>
+                  <p className="truncate text-sm font-medium text-gray-900">{doc.title}</p>
+                  <p className="mt-0.5 text-[10px] text-gray-500">{metaBits.join(' · ') || '—'}</p>
                   <div className="relative z-10 mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
                     {pages.length > 0 && (
                       <button
@@ -1310,7 +1417,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
                         onClick={() => setViewDoc(doc)}
                         className="text-xs font-semibold text-indigo-700 hover:underline"
                       >
-                        View large
+                        View
                       </button>
                     )}
                     {pages.length === 1 && (
@@ -1329,7 +1436,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
                             rel="noopener noreferrer"
                             className="text-xs font-medium text-slate-700 hover:underline"
                           >
-                            Open file
+                            Open
                           </a>
                         )}
                       </>
@@ -1346,7 +1453,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
                     <button
                       type="button"
                       onClick={() => openEditModal(doc)}
-                      className="relative z-20 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                      className="text-xs font-semibold text-indigo-700 hover:underline"
                     >
                       Edit
                     </button>
@@ -1354,7 +1461,7 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
                       type="button"
                       disabled={deletingDocId === String(doc.id)}
                       onClick={() => requestDelete(doc)}
-                      className="relative z-20 rounded border border-red-200 bg-red-50 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 cursor-pointer"
+                      className="text-xs font-semibold text-rose-700 hover:underline disabled:opacity-50"
                     >
                       {deletingDocId === String(doc.id) ? 'Removing…' : 'Remove'}
                     </button>
@@ -1432,11 +1539,60 @@ const ERMPatientDocuments = ({ patientLabel, patientPk, globalTitleSearch = '' }
         </div>
       )}
 
+      {pendingBulkDelete &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/50 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="emr-bulk-delete-title"
+            onClick={() => !bulkDeleting && setPendingBulkDelete(false)}
+          >
+            <div
+              className="w-full max-w-md rounded-xl border border-gray-200 bg-white shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="border-b border-gray-100 px-4 py-3">
+                <h3 id="emr-bulk-delete-title" className="text-sm font-bold text-gray-900">
+                  Delete selected documents?
+                </h3>
+              </div>
+              <div className="px-4 py-3">
+                <p className="text-sm text-gray-700">
+                  {bulkDeleting
+                    ? 'Deleting…'
+                    : `Permanently delete ${selectedCount} document${selectedCount === 1 ? '' : 's'}?`}
+                </p>
+              </div>
+              <div className="flex justify-end gap-2 border-t border-gray-100 px-4 py-3">
+                <button
+                  type="button"
+                  disabled={bulkDeleting}
+                  onClick={() => setPendingBulkDelete(false)}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkDeleting}
+                  onClick={confirmBulkDelete}
+                  className="rounded-md bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+                >
+                  {bulkDeleting ? 'Deleting…' : 'Delete'}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {pendingDeleteDoc &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="fixed inset-0 z-99999 flex items-center justify-center bg-black/50 p-4"
+            className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/50 p-4"
             role="dialog"
             aria-modal="true"
             aria-labelledby="emr-delete-doc-title"

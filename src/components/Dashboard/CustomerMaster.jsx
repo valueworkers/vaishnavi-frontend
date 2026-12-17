@@ -6,7 +6,7 @@ import CustomerEmrDocumentsModal from './CustomerEmrDocumentsModal'
 import CustomerPatientEditModal from './CustomerPatientEditModal'
 import { hasOwnerPrivileges } from '../../utils/authRoles'
 
-/** Columns shown in Customer Master (from GET /booking/patients/). */
+/** Columns shown in Customer Master (from GET /api/billing/patients/). */
 const KNOWN_COLUMN_ORDER = [
   'full_name',
   'patient_id',
@@ -295,11 +295,46 @@ const withListOrdering = (requestUrl, ordering) => {
   }
 }
 
+/** Unwrap locality/address blobs: `{ address }` object or JSON string `{"address":"tbd"}`. */
+const unwrapLocationText = (value) => {
+  if (value == null || value === '') return ''
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const label =
+      value.address ??
+      value.name ??
+      value.label ??
+      value.title ??
+      value.locality ??
+      value.full_name ??
+      null
+    if (label != null && String(label).trim()) return String(label).trim()
+    return ''
+  }
+  const text = String(value).trim()
+  if (!text) return ''
+  if (
+    (text.startsWith('{') && text.endsWith('}')) ||
+    (text.startsWith('[') && text.endsWith(']'))
+  ) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return unwrapLocationText(parsed)
+      }
+    } catch {
+      /* keep raw text */
+    }
+  }
+  return text
+}
+
 const readValue = (value) => {
   if (value == null) return '-'
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (typeof value === 'number') return String(value)
   if (typeof value === 'object') {
+    const label = unwrapLocationText(value)
+    if (label) return label
     try {
       return JSON.stringify(value)
     } catch {
@@ -343,9 +378,9 @@ const formatNullableText = (value) => {
   if (value == null || value === '') return '-'
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (typeof value === 'object') {
-    const label =
-      value.name ?? value.label ?? value.title ?? value.full_name ?? value.code ?? null
-    if (label != null && String(label).trim()) return String(label).trim()
+    const label = unwrapLocationText(value)
+    if (label) return label
+    if (value.code != null && String(value.code).trim()) return String(value.code).trim()
     try {
       return JSON.stringify(value)
     } catch {
@@ -364,6 +399,10 @@ const readCellValue = (patient, columnId) => {
   if (DATE_COLUMNS.has(columnId)) return formatDateValue(value)
   if (columnId === 'location_type') return formatLocationType(value)
   if (columnId === 'gender') return formatGender(value)
+  if (columnId === 'booking_locality' || columnId === 'address') {
+    const unwrapped = unwrapLocationText(value)
+    return unwrapped || '-'
+  }
   if (columnId === 'affiliate' || columnId === 'source' || columnId === 'referred_by') {
     return formatNullableText(value)
   }
@@ -567,7 +606,7 @@ const CustomerMaster = () => {
   }, [])
 
   const buildPatientsRequestUrl = (href = null) => {
-    const resolved = href ? resolveRequestUrl(href, baseUrl) : `${baseUrl}/booking/patients/`
+    const resolved = href ? resolveRequestUrl(href, baseUrl) : `${baseUrl}/api/billing/patients/`
     if (!resolved) return null
     const size = resolveRequestPageSize(pageSize, totalCountRef.current)
     return withListOrdering(
@@ -853,7 +892,7 @@ const CustomerMaster = () => {
       setSuccessMessage('')
 
       try {
-        await axios.delete(`${baseUrl}/booking/patients/${id}/`, {
+        await axios.delete(`${baseUrl}/api/billing/patients/${id}/`, {
           headers: { Authorization: `Bearer ${token}` },
         })
         setSelectedCustomersById((prev) => {

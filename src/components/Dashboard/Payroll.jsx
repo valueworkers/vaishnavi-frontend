@@ -7,11 +7,12 @@ import EmployeeCategoryFilterButton from './EmployeeCategoryFilterButton';
 import EmployeeNameSortButton from './EmployeeNameSortButton';
 import {
   EMPLOYEE_PAGE_SIZE_OPTIONS,
+  EMPLOYEE_NAME_ORDERING_OPTIONS,
   getEmployeeCategoryLabel,
   resolveEmployeePageSize,
 } from '../../utils/employeeListQuery';
 
-const EMPLOYEE_PAYROLL_PATH = '/payroll/employee-payroll/';
+const EMPLOYEE_PAYROLL_PATH = '/api/payroll/employee-payroll/';
 
 const SALARY_TYPE_OPTIONS = [
   { value: 'MONTHLY', label: 'Monthly' },
@@ -133,7 +134,12 @@ const buildEmployeePayrollUrl = (
   else urlObj.searchParams.delete('employee_profile__category');
 
   const order = String(ordering || '').trim();
-  if (order === 'first_name' || order === '-first_name') {
+  if (
+    order === 'first_name' ||
+    order === '-first_name' ||
+    order === 'last_name' ||
+    order === '-last_name'
+  ) {
     urlObj.searchParams.set('ordering', order);
   } else {
     urlObj.searchParams.delete('ordering');
@@ -294,7 +300,7 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
     const headers = getAuthHeaders();
     if (!headers) throw new Error('Authorization token missing. Please log in again.');
     const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-    const response = await axios.get(`${baseUrl}/payroll/salary-structures/?user_id=${userId}`, {
+    const response = await axios.get(`${baseUrl}/api/payroll/salary-structures/?user_id=${userId}`, {
       headers: { Authorization: headers.Authorization },
     });
     return extractArray(response.data);
@@ -460,20 +466,13 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
         loading: false,
         error: '',
       });
-    } catch (error) {
-      const responseData = error.response?.data;
-      const message =
-        (typeof responseData === 'string' && responseData) ||
-        responseData?.message ||
-        responseData?.detail ||
-        error.message ||
-        'Failed to load salary structure history.';
+    } catch {
       setStructureHistory({
         open: true,
         employee,
         rows: [],
         loading: false,
-        error: String(message),
+        error: 'Could not load salary structure history. Please try again.',
       });
     }
   };
@@ -608,11 +607,11 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
       };
 
       if (isAdd) {
-        await axios.post(`${baseUrl}/payroll/salary-structures/?user_id=${employee.id}`, payload, {
+        await axios.post(`${baseUrl}/api/payroll/salary-structures/?user_id=${employee.id}`, payload, {
           headers,
         });
       } else {
-        await axios.patch(`${baseUrl}/payroll/salary-structures/${structureId}/`, payload, {
+        await axios.patch(`${baseUrl}/api/payroll/salary-structures/${structureId}/`, payload, {
           headers,
         });
       }
@@ -725,7 +724,7 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
     setStructureDelete((prev) => ({ ...prev, deleting: true, error: '' }));
     try {
       const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-      await axios.delete(`${baseUrl}/payroll/salary-structures/${structureDelete.selectedId}/`, {
+      await axios.delete(`${baseUrl}/api/payroll/salary-structures/${structureDelete.selectedId}/`, {
         headers: { Authorization: headers.Authorization },
       });
       setStructureDelete({
@@ -947,6 +946,7 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
                       <th className="px-2 py-2 text-left text-[10px] font-semibold uppercase tracking-wide text-slate-800">
                         <EmployeeNameSortButton
                           value={nameOrdering}
+                          options={EMPLOYEE_NAME_ORDERING_OPTIONS}
                           onChange={(next) => {
                             setCurrentPage(1);
                             setNameOrdering(next);
@@ -1046,7 +1046,7 @@ const Payroll = ({ isVsreOwner, attendanceRecords = {} }) => {
                           {emp.mobile || '—'}
                         </td>
                         <td className="px-2 py-2 text-slate-700">
-                          {emp.employeeCategory || '—'}
+                          {getEmployeeCategoryLabel(emp.employeeCategory) || '—'}
                         </td>
                         <td className="px-2 py-2 text-slate-700">{emp.vendorName || '—'}</td>
                         <td className="whitespace-nowrap px-2 py-2 text-right text-slate-700">

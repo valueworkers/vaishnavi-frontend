@@ -1,208 +1,191 @@
-import React, { useState, useEffect } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { FiEye, FiEyeOff } from 'react-icons/fi'
+import {
+  isTenantAuthenticated,
+  requireTenantSlugOrMessage,
+  saveTenantAuthSession,
+  tenantLoginWithOtp,
+  tenantLoginWithPassword,
+  tenantRequestLoginOtp,
+  tenantRequestPasswordResetOtp,
+  tenantResetPassword,
+  tenantSignupCustomer,
+} from '../api/tenantAuth'
 import './Login.css'
-import axios from 'axios'
+
+const emptySignup = {
+  first_name: '',
+  middle_name: '',
+  last_name: '',
+  email: '',
+  mobile_number: '',
+  city: '',
+  password: '',
+  confirm_password: '',
+}
+
+function friendlyError(err, fallback) {
+  const data = err?.response?.data
+  if (!data) return err?.message || fallback
+  if (typeof data === 'string' && data.trim()) return data.trim()
+  if (typeof data.detail === 'string') return data.detail
+  if (typeof data.message === 'string') return data.message
+  if (typeof data.error === 'string') return data.error
+  if (typeof data === 'object') {
+    const key = Object.keys(data)[0]
+    const val = data[key]
+    if (Array.isArray(val) && val[0]) return String(val[0])
+    if (typeof val === 'string') return val
+  }
+  return fallback
+}
 
 const Login = () => {
   const navigate = useNavigate()
   const location = useLocation()
-  const [isSignup, setIsSignup] = useState(false)
-  const [formData, setFormData] = useState({
-    username: '',
-    email: '',
-    password: '',
-    confirmPassword: '',
-    firstName: '',
-    middleName: '',
-    lastName: '',
-    mobileNumber: '',
-    gender: '',
-    address: '',
-    city: '',
-  })
-  const [errors, setErrors] = useState({})
+  const tenantCheck = useMemo(() => requireTenantSlugOrMessage(), [])
+
+  const initialView =
+    location.pathname === '/signup' || location.state?.authMode === 'signup' ? 'signup' : 'login'
+
+  const [view, setView] = useState(initialView)
+  const [method, setMethod] = useState('password')
+  const [status, setStatus] = useState({ type: '', message: '' })
   const [isLoading, setIsLoading] = useState(false)
-  const [showPassword, setShowPassword] = useState(false)
 
+  const [passwordForm, setPasswordForm] = useState({ email: '', password: '' })
+  const [showLoginPassword, setShowLoginPassword] = useState(false)
 
-  const handleInputChange = (e) => {
-    const { name, value } = e.target
-    setFormData(prev => ({
-      ...prev,
-      [name]: value
-    }))
-    // Clear error when user starts typing
-    if (errors[name]) {
-      setErrors(prev => ({
-        ...prev,
-        [name]: ''
-      }))
-    }
-  }
+  const [otpForm, setOtpForm] = useState({ contact: '', otp: '' })
+  const [otpSent, setOtpSent] = useState(false)
 
-  // If already logged in, redirect home
-  useEffect(() => {
-    const authUserRaw = localStorage.getItem('authUser')
-    if (authUserRaw) {
-      navigate('/')
-    }
-  }, [navigate])
+  const [signupForm, setSignupForm] = useState(emptySignup)
+  const [showSignupPassword, setShowSignupPassword] = useState(false)
+  const [showSignupConfirm, setShowSignupConfirm] = useState(false)
 
-  useEffect(() => {
-    const requestedMode = location.state?.authMode
-    if (requestedMode === 'signup' || requestedMode === 'login') {
-      setIsSignup(requestedMode === 'signup')
-      // Consume router state once so in-page toggle is not overridden repeatedly.
-      navigate(location.pathname, { replace: true, state: null })
-    }
-  }, [location.state?.authMode, location.pathname, navigate])
+  const [forgotForm, setForgotForm] = useState({
+    username: '',
+    otp: '',
+    new_password: '',
+    confirm_password: '',
+  })
+  const [forgotOtpSent, setForgotOtpSent] = useState(false)
+  const [showForgotPassword, setShowForgotPassword] = useState(false)
+  const [showForgotConfirm, setShowForgotConfirm] = useState(false)
 
-  const validateForm = () => {
-    const newErrors = {}
+  const [showTokenPanel, setShowTokenPanel] = useState(false)
+  const [tokenValue, setTokenValue] = useState('')
 
-    if (isSignup) {
-      // Signup validation
-      if (!formData.firstName) {
-        newErrors.firstName = 'First name is required'
-      }
-
-      if (!formData.lastName) {
-        newErrors.lastName = 'Last name is required'
-      }
-
-      // Middle name is optional - no validation needed
-
-      if (!formData.gender) {
-        newErrors.gender = 'Gender is required'
-      }
-
-      if (!formData.address) {
-        newErrors.address = 'Address is required'
-      }
-
-      if (!formData.city) {
-        newErrors.city = 'City is required'
-      }
-
-      if (!formData.mobileNumber) {
-        newErrors.mobileNumber = 'Mobile number is required'
-      } else if (!/^\d{10}$/.test(formData.mobileNumber)) {
-        newErrors.mobileNumber = 'Mobile number must be 10 digits'
-      }
-
-      if (!formData.password) {
-        newErrors.password = 'Password is required'
-      } else if (formData.password.length < 6) {
-        newErrors.password = 'Password must be at least 6 characters'
-      }
-
-      if (!formData.confirmPassword) {
-        newErrors.confirmPassword = 'Please confirm your password'
-      } else if (formData.password !== formData.confirmPassword) {
-        newErrors.confirmPassword = 'Passwords do not match'
-      }
-    } else {
-      // Login validation
-      if (!formData.password) {
-        newErrors.password = 'Password is required'
-      }
-    }
-
-    if (!formData.email) {
-      newErrors.email = 'Email is required'
-    } else if (!/\S+@\S+\.\S+/.test(formData.email)) {
-      newErrors.email = 'Email is invalid'
-    }
-
-    setErrors(newErrors)
-    return Object.keys(newErrors).length === 0
-  }
-
-  const handleLogin = async (e) => {
-    e.preventDefault()
-    
-    // Validate form before making API call
-    if (!validateForm()) {
+  const resumeAfterAuth = () => {
+    const from = location.state?.from
+    const bookingState = location.state?.bookingState
+    if (typeof from === 'string' && from.startsWith('/') && from !== '/login' && from !== '/signup') {
+      navigate(from, { replace: true, state: bookingState || undefined })
       return
     }
+    navigate('/', { replace: true })
+  }
 
+  useEffect(() => {
+    if (isTenantAuthenticated()) resumeAfterAuth()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only redirect once when already authed on mount
+  }, [])
+
+  useEffect(() => {
+    if (location.pathname === '/signup') setView('signup')
+    else if (location.state?.authMode === 'signup') setView('signup')
+    else if (location.state?.authMode === 'login') setView('login')
+  }, [location.pathname, location.state?.authMode])
+
+  const disabled = isLoading || !tenantCheck.ok
+
+  const setError = (message) => setStatus({ type: 'error', message })
+  const setInfo = (message) => setStatus({ type: '', message })
+
+  const openLogin = () => {
+    setView('login')
+    setStatus({ type: '', message: '' })
+    setMethod('password')
+    navigate('/login', { replace: true, state: location.state })
+  }
+
+  const openSignup = () => {
+    setView('signup')
+    setStatus({ type: '', message: '' })
+    navigate('/signup', { replace: true, state: location.state })
+  }
+
+  const openForgot = () => {
+    setView('forgot')
+    setForgotOtpSent(false)
+    setStatus({ type: '', message: '' })
+  }
+
+  const switchMethod = (next) => {
+    setMethod(next)
+    setStatus({ type: '', message: '' })
+    if (next === 'otp') setOtpSent(false)
+  }
+
+  const handlePasswordLogin = async (e) => {
+    e.preventDefault()
+    if (!passwordForm.email || !passwordForm.password) {
+      setError('Email and password are required.')
+      return
+    }
     setIsLoading(true)
-    setErrors({}) // Clear any previous errors
-    
+    setStatus({ type: '', message: '' })
     try {
-      const response = await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/accounts/login/`, {
-        username: formData.email,
-        password: formData.password,
+      const data = await tenantLoginWithPassword({
+        username: passwordForm.email.trim(),
+        password: passwordForm.password,
       })
-      
-      if (response.data.message === `Login successful as ${response.data.user.user_type}`) {
-        // Store user data in localStorage
-        const userData = {
-          id: response.data.user.id,
-          email: response.data.user.email,
-          mobile_number: response.data.user.mobile_number,
-          first_name: response.data.user.first_name,
-          last_name: response.data.user.last_name,
-          middle_name: response.data.user.middle_name,
-          profile_pic: response.data.user.profile_pic || response.data.profile_pic || null,
-          profile_picture: response.data.user.profile_picture || response.data.profile_picture || null,
-          avatar: response.data.user.avatar || response.data.avatar || null,
-          user_type: response.data.user.user_type,
-          address: response.data.user.address,
-          city: response.data.user.city,
-          gender:response.data.user.gender,
-          has_venues: response.data.user.has_venues,
-          has_services: response.data.user.has_services,
-          has_resources: response.data.user.has_resources
-        }
-        
-        // Store tokens if available
-        if (response.data.tokens) {
-          const tokens = {
-            access_token: response.data.tokens.access,
-            refresh_token: response.data.tokens.refresh
-          }
-          localStorage.setItem('authTokens', JSON.stringify(tokens))
-          localStorage.setItem('refresh_token', response.data.tokens.refresh)
-          localStorage.setItem('access_token', response.data.tokens.access)
-        }
-        
-        // Store user data
-        localStorage.setItem('authUser', JSON.stringify(userData))
-        localStorage.setItem('user_type', userData.user_type)
-        // Notify other components about auth change
-        window.dispatchEvent(new Event('auth-changed'))
-        
-        // Reset form
-        setFormData({ username: '', email: '', password: '', confirmPassword: '', firstName: '', middleName: '', lastName: '', mobileNumber: '', gender: '', address: '', city: '' })
-        
-        // Redirect to home
-        navigate('/')
-        
-      } else {
-        setErrors({ general: 'Login failed. Please try again.' })
-      }
-      
-    } catch (error) {
-      console.error('Login error:', error)
-      
-      // Handle different types of errors
-      if (error.response) {
-        // Server responded with error status
-        if (error.response.status === 401) {
-          setErrors({ general: 'Invalid email or password' })
-        } else if (error.response.status === 400) {
-          setErrors({ general: 'Please check your credentials and try again' })
-        } else {
-          setErrors({ general: 'Login failed. Please try again.' })
-        }
-      } else if (error.request) {
-        // Network error
-        setErrors({ general: 'Network error. Please check your connection and try again.' })
-      } else {
-        // Other error
-        setErrors({ general: 'Login failed. Please try again.' })
-      }
+      saveTenantAuthSession(data)
+      resumeAfterAuth()
+    } catch (err) {
+      setError(friendlyError(err, 'Invalid email or password.'))
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const handleSendOtp = async (e) => {
+    e.preventDefault()
+    if (!otpForm.contact.trim()) {
+      setError('Email or phone is required.')
+      return
+    }
+    setIsLoading(true)
+    setStatus({ type: '', message: '' })
+    try {
+      await tenantRequestLoginOtp({ username: otpForm.contact.trim() })
+      setOtpSent(true)
+      setInfo(`OTP sent to ${otpForm.contact.trim()}`)
+    } catch (err) {
+      setError(friendlyError(err, 'Could not send OTP. Please try again.'))
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault()
+    if (!otpForm.otp.trim()) {
+      setError('Enter the OTP.')
+      return
+    }
+    setIsLoading(true)
+    setStatus({ type: '', message: '' })
+    try {
+      const data = await tenantLoginWithOtp({
+        username: otpForm.contact.trim(),
+        otp: otpForm.otp.trim(),
+      })
+      saveTenantAuthSession(data)
+      resumeAfterAuth()
+    } catch (err) {
+      setError(friendlyError(err, 'OTP verification failed.'))
     } finally {
       setIsLoading(false)
     }
@@ -210,407 +193,525 @@ const Login = () => {
 
   const handleSignup = async (e) => {
     e.preventDefault()
-    
-    // Validate form before making API call
-    if (!validateForm()) {
+    if (!signupForm.first_name.trim() || !signupForm.last_name.trim()) {
+      setError('First and last name are required.')
       return
     }
-
+    if (!signupForm.email.trim() || !signupForm.mobile_number.trim()) {
+      setError('Email and mobile are required.')
+      return
+    }
+    if (!signupForm.password || signupForm.password.length < 6) {
+      setError('Password must be at least 6 characters.')
+      return
+    }
+    if (signupForm.password !== signupForm.confirm_password) {
+      setError('Passwords do not match.')
+      return
+    }
     setIsLoading(true)
-    setErrors({}) // Clear any previous errors
-    
+    setStatus({ type: '', message: '' })
     try {
-      // Prepare signup data
-      const signupData = {
-        email: formData.email,
-        password: formData.password,
-        confirm_password: formData.confirmPassword,
-        first_name: formData.firstName,
-        middle_name: formData.middleName || '',
-        last_name: formData.lastName,
-        mobile_number: formData.mobileNumber,
-        gender: formData.gender,
-        address: formData.address,
-        city: formData.city,
+      const data = await tenantSignupCustomer({
+        email: signupForm.email.trim(),
+        password: signupForm.password,
+        confirm_password: signupForm.confirm_password,
+        first_name: signupForm.first_name.trim(),
+        middle_name: signupForm.middle_name.trim(),
+        last_name: signupForm.last_name.trim(),
+        mobile_number: signupForm.mobile_number.trim(),
+        city: signupForm.city.trim(),
+      })
+      if (data?.tokens?.access || data?.access) {
+        saveTenantAuthSession(data)
+        resumeAfterAuth()
+        return
       }
-      
-       // Api for the Signup
-       const response = await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/accounts/register/customer/`, signupData)
-       
-       if (response.data.message === "Registration successful" || response.status === 201) {
-         // Reset form
-         setFormData({ username: '', email: '', password: '', confirmPassword: '', firstName: '', middleName: '', lastName: '', mobileNumber: '', gender: '', address: '', city: '' })
-         
-         // Switch to login mode
-         setIsSignup(false)
-         
-         // Show success popup
-         setErrors({ success: 'Account created successfully! Please sign in.' })
-         
-         // Clear success message after 3 seconds
-         setTimeout(() => {
-           setErrors({})
-         }, 3000)
-         
-       } else {
-         setErrors({ general: 'Registration failed. Please try again.' })
-       }
-      
-    } catch (error) {
-      console.error('Signup error:', error)
-      
-      // Handle different types of errors
-      if (error.response) {
-        // Server responded with error status
-        if (error.response.status === 400) {
-          if (error.response.data?.email) {
-            setErrors({ email: 'Email already exists. Please use a different email.' })
-          } else if (error.response.data?.mobile_number) {
-            setErrors({ mobileNumber: 'Mobile number already exists. Please use a different number.' })
-          } else {
-            setErrors({ general: 'Please check your information and try again.' })
-          }
-        } else if (error.response.status === 422) {
-          setErrors({ general: 'Invalid data provided. Please check all fields.' })
-        } else {
-          setErrors({ general: 'Registration failed. Please try again.' })
-        }
-      } else if (error.request) {
-        // Network error
-        setErrors({ general: 'Network error. Please check your connection and try again.' })
-      } else {
-        // Other error
-        setErrors({ general: 'Registration failed. Please try again.' })
-      }
+      setPasswordForm((p) => ({ ...p, email: signupForm.email.trim() }))
+      setSignupForm(emptySignup)
+      setView('login')
+      setMethod('password')
+      setInfo('Account created successfully! Please sign in.')
+      navigate('/login', { replace: true, state: location.state })
+    } catch (err) {
+      setError(friendlyError(err, 'Registration failed. Please try again.'))
     } finally {
       setIsLoading(false)
     }
   }
 
-  const handleSubmit = (e) => {
-    if (isSignup) {
-      handleSignup(e)
-    } else {
-      handleLogin(e)
+  const handleSendResetOtp = async (e) => {
+    e.preventDefault()
+    if (!forgotForm.username.trim()) {
+      setError('Email or phone is required.')
+      return
+    }
+    setIsLoading(true)
+    setStatus({ type: '', message: '' })
+    try {
+      await tenantRequestPasswordResetOtp({ username: forgotForm.username.trim() })
+      setForgotOtpSent(true)
+      setInfo(`OTP sent to ${forgotForm.username.trim()}`)
+    } catch (err) {
+      setError(friendlyError(err, 'Could not send reset OTP.'))
+    } finally {
+      setIsLoading(false)
     }
   }
 
+  const handleResetPassword = async (e) => {
+    e.preventDefault()
+    if (!forgotForm.otp.trim() || !forgotForm.new_password) {
+      setError('OTP and new password are required.')
+      return
+    }
+    if (forgotForm.new_password.length < 6) {
+      setError('Password must be at least 6 characters.')
+      return
+    }
+    if (forgotForm.new_password !== forgotForm.confirm_password) {
+      setError('Passwords do not match.')
+      return
+    }
+    setIsLoading(true)
+    setStatus({ type: '', message: '' })
+    try {
+      await tenantResetPassword({
+        username: forgotForm.username.trim(),
+        otp: forgotForm.otp.trim(),
+        new_password: forgotForm.new_password,
+      })
+      setForgotForm({ username: '', otp: '', new_password: '', confirm_password: '' })
+      setForgotOtpSent(false)
+      setView('login')
+      setInfo('Password updated. Please sign in.')
+    } catch (err) {
+      setError(friendlyError(err, 'Could not reset password.'))
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const handleTokenLogin = (e) => {
+    e.preventDefault()
+    setStatus({
+      type: 'error',
+      message: 'Token login API / backend is under progress…',
+    })
+  }
+
+  const title =
+    view === 'signup' ? 'Create account' : view === 'forgot' ? 'Reset password' : 'Sign in'
+  const lead =
+    view === 'signup'
+      ? 'Register as a customer for this care site.'
+      : view === 'forgot'
+        ? 'Verify with OTP, then choose a new password.'
+        : 'Sign in with password or OTP.'
+
   return (
-    <div className="login-container">
-      <div className={`login-card ${isSignup ? 'signup-card' : ''}`}>
-        <div className="login-header">
-          <h2>{isSignup ? 'Create Account' : 'Welcome Back'}</h2>
-          <p>{isSignup ? 'Sign up for a new account' : 'Sign in to your account'}</p>
-        </div>
+    <div className="tenant-login-page">
+      <div className={`tenant-login-card ${view === 'signup' ? 'is-signup' : ''}`}>
+        <p className="tenant-login-eyebrow">Vaishnavi Medicare</p>
+        <h1>{title}</h1>
+        <p className="tenant-login-lead">{lead}</p>
 
-        <form onSubmit={handleSubmit} className={`login-form ${isSignup ? 'signup-form' : ''}`}>
-          {errors.success && (
-            <div className="success-popup">
-              <div className="success-icon">✓</div>
-              <div className="success-text">{errors.success}</div>
-            </div>
-          )}
-          
-          {errors.general && (
-            <div className="error-message general-error">
-              {errors.general}
-            </div>
-          )}
+        {!tenantCheck.ok ? (
+          <div className="tenant-login-status is-error" role="alert">
+            {tenantCheck.message}
+          </div>
+        ) : null}
 
-          {isSignup ? (
-            <div className="signup-form-grid">
-              <div className="form-group">
-                <label htmlFor="firstName">First Name <span className="required">*</span></label>
-                <input
-                  type="text"
-                  id="firstName"
-                  name="firstName"
-                  value={formData.firstName}
-                  onChange={handleInputChange}
-                  placeholder="Enter your first name"
-                  className={errors.firstName ? 'error' : ''}
-                  required
-                />
-                {errors.firstName && <span className="error-text">{errors.firstName}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="lastName">Last Name <span className="required">*</span></label>
-                <input
-                  type="text"
-                  id="lastName"
-                  name="lastName"
-                  value={formData.lastName}
-                  onChange={handleInputChange}
-                  placeholder="Enter your last name"
-                  className={errors.lastName ? 'error' : ''}
-                  required
-                />
-                {errors.lastName && <span className="error-text">{errors.lastName}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="middleName">Middle Name (Optional)</label>
-                <input
-                  type="text"
-                  id="middleName"
-                  name="middleName"
-                  value={formData.middleName || ''}
-                  onChange={handleInputChange}
-                  placeholder="Enter your middle name"
-                  className={errors.middleName ? 'error' : ''}
-                />
-                {errors.middleName && <span className="error-text">{errors.middleName}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="gender">Gender <span className="required">*</span></label>
-                <select
-                  id="gender"
-                  name="gender"
-                  value={formData.gender || ''}
-                  onChange={handleInputChange}
-                  className={errors.gender ? 'error' : ''}
-                  required
-                >
-                  <option value="">Select gender</option>
-                  <option value="M">Male</option>
-                  <option value="F">Female</option>
-                  <option value="O">Other</option>
-                </select>
-                {errors.gender && <span className="error-text">{errors.gender}</span>}
-              </div>
-
-              <div className="form-group signup-form-full-width">
-                <label htmlFor="address">Address <span className="required">*</span></label>
-                <input
-                  type="text"
-                  id="address"
-                  name="address"
-                  value={formData.address || ''}
-                  onChange={handleInputChange}
-                  placeholder="Enter your address"
-                  className={errors.address ? 'error' : ''}
-                  required
-                />
-                {errors.address && <span className="error-text">{errors.address}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="city">City <span className="required">*</span></label>
-                <input
-                  type="text"
-                  id="city"
-                  name="city"
-                  value={formData.city || ''}
-                  onChange={handleInputChange}
-                  placeholder="Enter your city"
-                  className={errors.city ? 'error' : ''}
-                  required
-                />
-                {errors.city && <span className="error-text">{errors.city}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="mobileNumber">Mobile Number <span className="required">*</span></label>
-                <input
-                  type="tel"
-                  id="mobileNumber"
-                  name="mobileNumber"
-                  value={formData.mobileNumber}
-                  onChange={handleInputChange}
-                  placeholder="Enter your mobile number"
-                  className={errors.mobileNumber ? 'error' : ''}
-                  required
-                />
-                {errors.mobileNumber && <span className="error-text">{errors.mobileNumber}</span>}
-              </div>
-
-              <div className="form-group signup-form-full-width">
-                <label htmlFor="email">Email Address <span className="required">*</span></label>
-                <input
-                  type="email"
-                  id="email"
-                  name="email"
-                  value={formData.email}
-                  onChange={handleInputChange}
-                  placeholder="Enter your email"
-                  className={errors.email ? 'error' : ''}
-                  required
-                />
-                {errors.email && <span className="error-text">{errors.email}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="password">Password <span className="required">*</span></label>
-                <div className="password-input-container">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    id="password"
-                    name="password"
-                    value={formData.password}
-                    onChange={handleInputChange}
-                    placeholder="Enter your password"
-                    className={errors.password ? 'error' : ''}
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle"
-                    onClick={() => setShowPassword(!showPassword)}
-                    tabIndex="-1"
-                  >
-                    {showPassword ? (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
-                        <line x1="1" y1="1" x2="23" y2="23"/>
-                      </svg>
-                    ) : (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                        <circle cx="12" cy="12" r="3"/>
-                      </svg>
-                    )}
-                  </button>
-                </div>
-                {errors.password && <span className="error-text">{errors.password}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="confirmPassword">Confirm Password <span className="required">*</span></label>
-                <div className="password-input-container">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    id="confirmPassword"
-                    name="confirmPassword"
-                    value={formData.confirmPassword}
-                    onChange={handleInputChange}
-                    placeholder="Confirm your password"
-                    className={errors.confirmPassword ? 'error' : ''}
-                    required
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle"
-                    onClick={() => setShowPassword(!showPassword)}
-                    tabIndex="-1"
-                  >
-                    {showPassword ? (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
-                        <line x1="1" y1="1" x2="23" y2="23"/>
-                      </svg>
-                    ) : (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                        <circle cx="12" cy="12" r="3"/>
-                      </svg>
-                    )}
-                  </button>
-                </div>
-                {errors.confirmPassword && <span className="error-text">{errors.confirmPassword}</span>}
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="form-group">
-                <label htmlFor="email">Email Address</label>
-                <input
-                  type="email"
-                  id="email"
-                  name="email"
-                  value={formData.email}
-                  onChange={handleInputChange}
-                  placeholder="Enter your email"
-                  className={errors.email ? 'error' : ''}
-                />
-                {errors.email && <span className="error-text">{errors.email}</span>}
-              </div>
-
-              <div className="form-group">
-                <label htmlFor="password">Password</label>
-                <div className="password-input-container">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    id="password"
-                    name="password"
-                    value={formData.password}
-                    onChange={handleInputChange}
-                    placeholder="Enter your password"
-                    className={errors.password ? 'error' : ''}
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle"
-                    onClick={() => setShowPassword(!showPassword)}
-                    tabIndex="-1"
-                  >
-                    {showPassword ? (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
-                        <line x1="1" y1="1" x2="23" y2="23"/>
-                      </svg>
-                    ) : (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                        <circle cx="12" cy="12" r="3"/>
-                      </svg>
-                    )}
-                  </button>
-                </div>
-                {errors.password && <span className="error-text">{errors.password}</span>}
-              </div>
-            </>
-          )}
-
-          {!isSignup && (
-            <div className="form-options">
-              <a
-                href="#"
-                className="forgot-password"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigate('/reset-password')
-                }}
-              >
-                Forgot Password?
-              </a>
-            </div>
-          )}
-
-          <button 
-            type="submit" 
-            className="login-button"
-            disabled={isLoading}
+        {status.message ? (
+          <div
+            className={`tenant-login-status ${status.type === 'error' ? 'is-error' : ''}`}
+            role="status"
           >
-            {isLoading ? (
-              <div className="button-loader">
-                <div className="spinner"></div>
-                <span>{isSignup ? 'Creating Account...' : 'Signing In...'}</span>
-              </div>
-            ) : (
-              isSignup ? 'Sign Up' : 'Sign In'
-            )}
-          </button>
-        </form>
+            {status.message}
+          </div>
+        ) : null}
 
-        <div className="login-footer">
-          <p>
-            {isSignup ? "Already have an account? " : "Don't have an account? "}
-            <a 
-              href="#" 
-              className="signup-link"
-              onClick={(e) => {
-                e.preventDefault()
-                setIsSignup(!isSignup)
-                setFormData({ username: '', email: '', password: '', confirmPassword: '', firstName: '', middleName: '', lastName: '', mobileNumber: '', gender: '', address: '', city: '' })
-                setErrors({})
-              }}
-            >
-              {isSignup ? 'Sign in' : 'Sign up'}
-            </a>
-          </p>
-        </div>
+        {view === 'login' ? (
+          <>
+            <div className="tenant-login-tabs" role="tablist" aria-label="Sign-in method">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={method === 'password'}
+                className={method === 'password' ? 'is-active' : ''}
+                onClick={() => switchMethod('password')}
+              >
+                Password
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={method === 'otp'}
+                className={method === 'otp' ? 'is-active' : ''}
+                onClick={() => switchMethod('otp')}
+              >
+                OTP
+              </button>
+            </div>
+
+            {method === 'password' ? (
+              <form className="tenant-login-form" onSubmit={handlePasswordLogin}>
+                <label className="tenant-login-label" htmlFor="login-email">
+                  Email
+                </label>
+                <input
+                  id="login-email"
+                  type="email"
+                  required
+                  autoComplete="username"
+                  value={passwordForm.email}
+                  onChange={(e) => setPasswordForm((p) => ({ ...p, email: e.target.value }))}
+                  className="tenant-login-input"
+                />
+                <div className="tenant-login-label-row">
+                  <label className="tenant-login-label" htmlFor="login-password">
+                    Password
+                  </label>
+                  <button type="button" className="tenant-login-linkish" onClick={openForgot}>
+                    Forgot?
+                  </button>
+                </div>
+                <div className="tenant-login-password-wrap">
+                  <input
+                    id="login-password"
+                    type={showLoginPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={passwordForm.password}
+                    onChange={(e) => setPasswordForm((p) => ({ ...p, password: e.target.value }))}
+                    className="tenant-login-input"
+                  />
+                  <button
+                    type="button"
+                    className="tenant-login-eye"
+                    onClick={() => setShowLoginPassword((v) => !v)}
+                    aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showLoginPassword ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                </div>
+                <button type="submit" className="tenant-login-submit" disabled={disabled}>
+                  {isLoading ? 'Signing in…' : 'Sign in'}
+                </button>
+              </form>
+            ) : (
+              <form
+                className="tenant-login-form"
+                onSubmit={otpSent ? handleVerifyOtp : handleSendOtp}
+              >
+                <label className="tenant-login-label" htmlFor="otp-contact">
+                  Email / phone
+                </label>
+                <input
+                  id="otp-contact"
+                  type="text"
+                  required
+                  disabled={otpSent || disabled}
+                  value={otpForm.contact}
+                  onChange={(e) => setOtpForm((p) => ({ ...p, contact: e.target.value }))}
+                  className="tenant-login-input"
+                />
+                {otpSent ? (
+                  <>
+                    <label className="tenant-login-label" htmlFor="otp-code">
+                      OTP
+                    </label>
+                    <input
+                      id="otp-code"
+                      inputMode="numeric"
+                      required
+                      value={otpForm.otp}
+                      onChange={(e) => setOtpForm((p) => ({ ...p, otp: e.target.value }))}
+                      className="tenant-login-input"
+                    />
+                    <button type="submit" className="tenant-login-submit" disabled={disabled}>
+                      {isLoading ? 'Verifying…' : 'Verify & sign in'}
+                    </button>
+                    <button
+                      type="button"
+                      className="tenant-login-secondary"
+                      disabled={disabled}
+                      onClick={() => {
+                        setOtpSent(false)
+                        setOtpForm((p) => ({ ...p, otp: '' }))
+                        setStatus({ type: '', message: '' })
+                      }}
+                    >
+                      Change contact
+                    </button>
+                  </>
+                ) : (
+                  <button type="submit" className="tenant-login-submit" disabled={disabled}>
+                    {isLoading ? 'Sending…' : 'Send OTP'}
+                  </button>
+                )}
+              </form>
+            )}
+
+            <div className="tenant-login-footer-links">
+              <button type="button" className="tenant-login-linkish" onClick={openSignup}>
+                New customer? Create account
+              </button>
+              <button
+                type="button"
+                className="tenant-login-linkish"
+                onClick={() => setShowTokenPanel((v) => !v)}
+              >
+                {showTokenPanel ? 'Hide token login' : 'Have an access token?'}
+              </button>
+            </div>
+            {showTokenPanel ? (
+              <form className="tenant-login-form tenant-login-token" onSubmit={handleTokenLogin}>
+                <label className="tenant-login-label" htmlFor="token-login">
+                  Access token
+                </label>
+                <textarea
+                  id="token-login"
+                  rows={3}
+                  value={tokenValue}
+                  onChange={(e) => setTokenValue(e.target.value)}
+                  className="tenant-login-input"
+                />
+                <button type="submit" className="tenant-login-secondary" disabled={disabled}>
+                  Sign in with token
+                </button>
+              </form>
+            ) : null}
+          </>
+        ) : null}
+
+        {view === 'signup' ? (
+          <form className="tenant-login-form" onSubmit={handleSignup}>
+            <div className="tenant-login-grid-3">
+              <div>
+                <label className="tenant-login-label" htmlFor="su-first">
+                  First name
+                </label>
+                <input
+                  id="su-first"
+                  required
+                  value={signupForm.first_name}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, first_name: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+              <div>
+                <label className="tenant-login-label" htmlFor="su-middle">
+                  Middle name
+                </label>
+                <input
+                  id="su-middle"
+                  value={signupForm.middle_name}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, middle_name: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+              <div>
+                <label className="tenant-login-label" htmlFor="su-last">
+                  Last name
+                </label>
+                <input
+                  id="su-last"
+                  required
+                  value={signupForm.last_name}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, last_name: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+            </div>
+            <div className="tenant-login-grid-3">
+              <div>
+                <label className="tenant-login-label" htmlFor="su-email">
+                  Email
+                </label>
+                <input
+                  id="su-email"
+                  type="email"
+                  required
+                  value={signupForm.email}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, email: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+              <div>
+                <label className="tenant-login-label" htmlFor="su-mobile">
+                  Mobile
+                </label>
+                <input
+                  id="su-mobile"
+                  required
+                  value={signupForm.mobile_number}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, mobile_number: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+              <div>
+                <label className="tenant-login-label" htmlFor="su-city">
+                  City
+                </label>
+                <input
+                  id="su-city"
+                  value={signupForm.city}
+                  onChange={(e) => setSignupForm((p) => ({ ...p, city: e.target.value }))}
+                  className="tenant-login-input"
+                />
+              </div>
+            </div>
+            <div className="tenant-login-grid-2">
+              <div>
+                <label className="tenant-login-label" htmlFor="su-pass">
+                  Password
+                </label>
+                <div className="tenant-login-password-wrap">
+                  <input
+                    id="su-pass"
+                    type={showSignupPassword ? 'text' : 'password'}
+                    required
+                    value={signupForm.password}
+                    onChange={(e) => setSignupForm((p) => ({ ...p, password: e.target.value }))}
+                    className="tenant-login-input"
+                  />
+                  <button
+                    type="button"
+                    className="tenant-login-eye"
+                    onClick={() => setShowSignupPassword((v) => !v)}
+                    aria-label={showSignupPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showSignupPassword ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="tenant-login-label" htmlFor="su-confirm">
+                  Confirm
+                </label>
+                <div className="tenant-login-password-wrap">
+                  <input
+                    id="su-confirm"
+                    type={showSignupConfirm ? 'text' : 'password'}
+                    required
+                    value={signupForm.confirm_password}
+                    onChange={(e) =>
+                      setSignupForm((p) => ({ ...p, confirm_password: e.target.value }))
+                    }
+                    className="tenant-login-input"
+                  />
+                  <button
+                    type="button"
+                    className="tenant-login-eye"
+                    onClick={() => setShowSignupConfirm((v) => !v)}
+                    aria-label={showSignupConfirm ? 'Hide password' : 'Show password'}
+                  >
+                    {showSignupConfirm ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button type="submit" className="tenant-login-submit" disabled={disabled}>
+              {isLoading ? 'Creating…' : 'Create account'}
+            </button>
+            <button type="button" className="tenant-login-linkish" onClick={openLogin}>
+              Already have an account? Sign in
+            </button>
+          </form>
+        ) : null}
+
+        {view === 'forgot' ? (
+          <form
+            className="tenant-login-form"
+            onSubmit={forgotOtpSent ? handleResetPassword : handleSendResetOtp}
+          >
+            <label className="tenant-login-label" htmlFor="fg-user">
+              Email / phone
+            </label>
+            <input
+              id="fg-user"
+              required
+              disabled={forgotOtpSent || disabled}
+              value={forgotForm.username}
+              onChange={(e) => setForgotForm((p) => ({ ...p, username: e.target.value }))}
+              className="tenant-login-input"
+            />
+            {forgotOtpSent ? (
+              <>
+                <label className="tenant-login-label" htmlFor="fg-otp">
+                  OTP
+                </label>
+                <input
+                  id="fg-otp"
+                  inputMode="numeric"
+                  required
+                  value={forgotForm.otp}
+                  onChange={(e) => setForgotForm((p) => ({ ...p, otp: e.target.value }))}
+                  className="tenant-login-input"
+                />
+                <label className="tenant-login-label" htmlFor="fg-new">
+                  New password
+                </label>
+                <div className="tenant-login-password-wrap">
+                  <input
+                    id="fg-new"
+                    type={showForgotPassword ? 'text' : 'password'}
+                    required
+                    value={forgotForm.new_password}
+                    onChange={(e) => setForgotForm((p) => ({ ...p, new_password: e.target.value }))}
+                    className="tenant-login-input"
+                  />
+                  <button
+                    type="button"
+                    className="tenant-login-eye"
+                    onClick={() => setShowForgotPassword((v) => !v)}
+                    aria-label={showForgotPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showForgotPassword ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                </div>
+                <label className="tenant-login-label" htmlFor="fg-confirm">
+                  Confirm password
+                </label>
+                <div className="tenant-login-password-wrap">
+                  <input
+                    id="fg-confirm"
+                    type={showForgotConfirm ? 'text' : 'password'}
+                    required
+                    value={forgotForm.confirm_password}
+                    onChange={(e) =>
+                      setForgotForm((p) => ({ ...p, confirm_password: e.target.value }))
+                    }
+                    className="tenant-login-input"
+                  />
+                  <button
+                    type="button"
+                    className="tenant-login-eye"
+                    onClick={() => setShowForgotConfirm((v) => !v)}
+                    aria-label={showForgotConfirm ? 'Hide password' : 'Show password'}
+                  >
+                    {showForgotConfirm ? <FiEyeOff /> : <FiEye />}
+                  </button>
+                </div>
+                <button type="submit" className="tenant-login-submit" disabled={disabled}>
+                  {isLoading ? 'Updating…' : 'Update password'}
+                </button>
+              </>
+            ) : (
+              <button type="submit" className="tenant-login-submit" disabled={disabled}>
+                {isLoading ? 'Sending…' : 'Send OTP'}
+              </button>
+            )}
+            <button type="button" className="tenant-login-linkish" onClick={openLogin}>
+              Back to sign in
+            </button>
+          </form>
+        ) : null}
+
+        <Link to="/" className="tenant-login-home">
+          Back to home
+        </Link>
       </div>
     </div>
   )

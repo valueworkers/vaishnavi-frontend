@@ -1,0 +1,2513 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import axios from 'axios'
+import * as XLSX from 'xlsx'
+import { FiLoader, FiPlus, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
+import { FaWhatsapp } from 'react-icons/fa'
+import {
+  createPatientResource,
+  deletePatientResource,
+  friendlyCareResourcesError,
+  getMonthEndResourceInvoice,
+  issueMonthEndResourceInvoice,
+  listCatalogResourcesDropdown,
+  listPatientResources,
+  listResourceVariants,
+  resolveBillingResourcePks,
+} from '../../api/careResourcesApi'
+import { getProduct, listProducts } from '../../api/products'
+import { SITE_EMAIL, SITE_PHONE_DISPLAY } from '../../constants/siteContact'
+import {
+  openResourceInvoicePrint,
+  RESOURCE_INVOICE_PRINT_COLUMNS,
+} from '../../utils/resourceInvoicePrint'
+import { btnGhost, btnPrimary, btnSecondary, fieldClass, labelClass } from '../../utils/ui'
+import PageHeader from '../wix-ui/PageHeader'
+import StatusBanner from '../wix-ui/StatusBanner'
+import Modal from '../wix-ui/Modal'
+import SearchPick from '../wix-ui/SearchPick'
+import InvoiceDocumentPreview from '../wix-ui/InvoiceDocumentPreview'
+import { EmptyState, ErrorState, LoadingState } from '../wix-ui/PageState'
+
+const ORG_NAME = 'Vaishnavi Medicare'
+
+function todayISO() {
+  return new Date().toISOString().slice(0, 10)
+}
+
+function monthValue(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+function monthEndDate(ym) {
+  const [y, m] = String(ym).split('-').map(Number)
+  const last = new Date(y, m, 0)
+  return last.toISOString().slice(0, 10)
+}
+
+function money(n) {
+  return `₹${(Number(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+}
+
+function patientFullName(p) {
+  if (!p) return ''
+  if (p.name) return String(p.name)
+  if (p.patient_name) return String(p.patient_name)
+  if (p.label) return String(p.label)
+  return [p.first_name, p.middle_name, p.last_name].filter(Boolean).join(' ') || `Patient #${p.id}`
+}
+
+function normalizePatient(p) {
+  if (!p) return null
+  return {
+    ...p,
+    id: p.id,
+    name: patientFullName(p),
+    code: p.patient_code || p.code || p.id,
+  }
+}
+
+async function fetchPatientsPage({ page = 1, pageSize = 40, search = '' } = {}) {
+  const base = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
+  const { data } = await axios.get(`${base}/api/billing/patients/`, {
+    params: {
+      page,
+      page_size: pageSize,
+      search: search || undefined,
+      ordering: 'first_name',
+    },
+  })
+  const items = (Array.isArray(data) ? data : data?.results || []).map(normalizePatient)
+  return {
+    items,
+    next: data?.next || null,
+    page,
+  }
+}
+
+function monthParts(ym) {
+  const [y, m] = String(ym || '').split('-')
+  return { year: y, month: m ? String(Number(m)) : '' }
+}
+
+const UOM_OPTIONS = ['Pcs', 'Box', 'Pack', 'Unit', 'Day']
+
+const MAP_SOURCES = [
+  { key: 'wix', label: 'Wix' },
+  { key: 'zoho', label: 'Zoho' },
+  { key: 'custom', label: 'Custom API' },
+]
+
+/** Half-rates for CGST+SGST (and matching IGST totals). */
+const GST_HALF_RATES = [0, 0.05, 0.125, 0.5, 0.75, 1.5, 2.5, 3, 3.75, 6, 9, 14, 20]
+
+const formatGstHalf = (n) => {
+  const num = Number(n) || 0
+  if (num === 0) return '0'
+  if (Number.isInteger(num)) return String(num)
+  return num.toFixed(3)
+}
+
+const formatGstTotal = (n) => {
+  const num = Number(n) || 0
+  if (num === 0) return '0'
+  if (Number.isInteger(num)) return String(num)
+  return num.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
+}
+
+const CGST_SGST_RATE_OPTIONS = GST_HALF_RATES.map((half) => {
+  const total = half * 2
+  return {
+    value: String(half),
+    label: `${formatGstHalf(half)} + ${formatGstHalf(half)} (${formatGstTotal(total)}%)`,
+    half,
+    total,
+  }
+})
+
+const IGST_RATE_OPTIONS = GST_HALF_RATES.map((half) => {
+  const total = half * 2
+  return {
+    value: String(total),
+    label: Number.isInteger(total) || total === 0 ? `${formatGstTotal(total)}%` : `${Number(total).toFixed(3)}%`,
+    total,
+  }
+})
+
+const EMPTY_MAP = {
+  date: todayISO(),
+  patientId: '',
+  patientName: '',
+  patientCode: '',
+  resourceSource: 'custom',
+  resourceId: '',
+  resourceName: '',
+  variantId: '',
+  variantLabel: '',
+  qty: '1',
+  rate: '',
+  note: '',
+  uom: 'Pcs',
+  gstType: 'cgst_sgst', // cgst_sgst | igst
+  gstRateValue: '0', // half for cgst_sgst, total for igst
+}
+
+const DAILY_LS_ORDER = 'resourceBooking_daily_columnOrder'
+const DAILY_LS_VIS = 'resourceBooking_daily_columnVisibility'
+
+/** Import template headers (API wiring pending). Match create patient-resource fields. */
+const IMPORT_EXCEL_HEADERS = [
+  'Patient ID*',
+  'Date* (YYYY-MM-DD)',
+  'Resource ID*',
+  'Variant ID',
+  'Qty*',
+  'UOM',
+  'Unit price*',
+  'Disc %',
+  'GST %',
+  'CGST %',
+  'SGST %',
+  'IGST %',
+  'HSN/SAC',
+  'Specification',
+  'Description',
+]
+
+const IMPORT_EXCEL_ACCEPT =
+  '.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'
+
+function isResourceImportExcelFile(file) {
+  if (!file) return false
+  const name = String(file.name || '').toLowerCase()
+  const type = String(file.type || '')
+  if (/\.(xlsx|xls)$/i.test(name)) return true
+  return type.includes('sheet') || type.includes('excel') || type === 'application/vnd.ms-excel'
+}
+
+function downloadResourceImportTemplate() {
+  const sheet = XLSX.utils.aoa_to_sheet([
+    IMPORT_EXCEL_HEADERS,
+    ['2381', todayISO(), '1', '1', '1', 'PCS', '400.00', '0', '5', '2.5', '2.5', '0', '9993', '', ''],
+  ])
+  sheet['!cols'] = IMPORT_EXCEL_HEADERS.map((h) => ({ wch: Math.max(12, String(h).length + 2) }))
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Import mappings')
+  XLSX.writeFile(workbook, 'resource-booking-import-template.xlsx')
+}
+
+/** Patient-resources list columns (API fields + actions). */
+const DAILY_COLUMNS = [
+  { id: 'patient_name', label: 'Patient' },
+  { id: 'patient', label: 'Patient ID' },
+  { id: 'date', label: 'Date' },
+  { id: 'resource_name', label: 'Resource' },
+  { id: 'resource_variant_label', label: 'Variant' },
+  { id: 'description', label: 'Description' },
+  { id: 'specification', label: 'Specification' },
+  { id: 'hsn_sac', label: 'HSN/SAC' },
+  { id: 'lead_time', label: 'Lead time' },
+  { id: 'quantity', label: 'Qty' },
+  { id: 'uom', label: 'UOM' },
+  { id: 'unit_price', label: 'Unit price' },
+  { id: 'discount_percent', label: 'Disc %' },
+  { id: 'discount_amount', label: 'Disc amt' },
+  { id: 'gst_rate', label: 'GST %' },
+  { id: 'taxable_value', label: 'Taxable' },
+  { id: 'cgst_amount', label: 'CGST' },
+  { id: 'sgst_amount', label: 'SGST' },
+  { id: 'igst_amount', label: 'IGST' },
+  { id: 'amount', label: 'Amount' },
+  { id: 'invoice_number', label: 'Invoice #' },
+  { id: 'invoice_status', label: 'Invoice status' },
+  { id: 'invoice', label: 'Invoice ID' },
+  { id: 'line_type', label: 'Line type' },
+  { id: 'position', label: 'Pos' },
+  { id: 'id', label: 'Line ID' },
+  { id: 'resource', label: 'Resource ID' },
+  { id: 'resource_variant', label: 'Variant ID' },
+  { id: 'actions', label: 'Actions', locked: true },
+]
+
+const DAILY_COLUMN_IDS = DAILY_COLUMNS.map((c) => c.id)
+const DAILY_COLUMN_LABEL = Object.fromEntries(DAILY_COLUMNS.map((c) => [c.id, c.label]))
+const DAILY_MONEY_COLS = new Set([
+  'unit_price',
+  'discount_amount',
+  'taxable_value',
+  'cgst_amount',
+  'sgst_amount',
+  'igst_amount',
+  'amount',
+])
+const DAILY_DEFAULT_HIDDEN = new Set([
+  'patient',
+  'lead_time',
+  'discount_percent',
+  'discount_amount',
+  'invoice',
+  'line_type',
+  'position',
+  'id',
+  'resource',
+  'resource_variant',
+])
+
+function loadDailyColumnOrder() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DAILY_LS_ORDER) || '[]')
+    if (!Array.isArray(raw) || !raw.length) return [...DAILY_COLUMN_IDS]
+    const allowed = new Set(DAILY_COLUMN_IDS)
+    const next = raw.filter((id) => allowed.has(id))
+    for (const id of DAILY_COLUMN_IDS) {
+      if (!next.includes(id)) next.push(id)
+    }
+    return next
+  } catch {
+    return [...DAILY_COLUMN_IDS]
+  }
+}
+
+function loadDailyColumnVisibility() {
+  const base = Object.fromEntries(
+    DAILY_COLUMN_IDS.map((id) => [id, id === 'actions' ? true : !DAILY_DEFAULT_HIDDEN.has(id)])
+  )
+  try {
+    const saved = JSON.parse(localStorage.getItem(DAILY_LS_VIS) || '{}')
+    if (!saved || typeof saved !== 'object') return base
+    for (const id of DAILY_COLUMN_IDS) {
+      if (id === 'actions') {
+        base[id] = true
+        continue
+      }
+      if (typeof saved[id] === 'boolean') base[id] = saved[id]
+    }
+    return base
+  } catch {
+    return base
+  }
+}
+
+function reorderDailyColumns(order, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return order
+  if (fromId === 'actions' || toId === 'actions') return order
+  const data = order.filter((id) => id !== 'actions' && id !== fromId)
+  const toIdx = data.indexOf(toId)
+  if (toIdx < 0) return order
+  data.splice(toIdx, 0, fromId)
+  data.push('actions')
+  return data
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function dailyCellText(row, colId) {
+  if (!row || colId === 'actions') return ''
+  const raw = row[colId]
+  if (raw == null || raw === '') return '—'
+  if (DAILY_MONEY_COLS.has(colId)) {
+    const n = Number(raw)
+    return Number.isFinite(n) ? n.toFixed(2) : String(raw)
+  }
+  if (colId === 'quantity' || colId === 'discount_percent' || colId === 'gst_rate') {
+    const n = Number(raw)
+    return Number.isFinite(n) ? String(n) : String(raw)
+  }
+  return String(raw)
+}
+
+function dailyCellDisplay(row, colId) {
+  if (!row || colId === 'actions') return null
+  const text = dailyCellText(row, colId)
+  if (DAILY_MONEY_COLS.has(colId) && text !== '—') return moneyFixed(text)
+  return text
+}
+
+const INV_LS_ORDER = 'resourceBooking_invoice_columnOrder'
+const INV_LS_VIS = 'resourceBooking_invoice_columnVisibility'
+
+/** Month-end invoice line columns (from resource-invoices/month-end items). */
+const INV_LINE_COLUMNS = [
+  { id: 'position', label: 'Pos' },
+  { id: 'date', label: 'Date' },
+  { id: 'line_type', label: 'Line type' },
+  { id: 'resource_name', label: 'Resource' },
+  { id: 'resource_variant_label', label: 'Variant' },
+  { id: 'description', label: 'Description' },
+  { id: 'specification', label: 'Specification' },
+  { id: 'hsn_sac', label: 'HSN/SAC' },
+  { id: 'lead_time', label: 'Lead time' },
+  { id: 'quantity', label: 'Qty' },
+  { id: 'uom', label: 'UOM' },
+  { id: 'unit_price', label: 'Unit price' },
+  { id: 'discount_percent', label: 'Disc %' },
+  { id: 'discount_amount', label: 'Disc amt' },
+  { id: 'gst_rate', label: 'GST %' },
+  { id: 'taxable_value', label: 'Taxable' },
+  { id: 'cgst_amount', label: 'CGST' },
+  { id: 'sgst_amount', label: 'SGST' },
+  { id: 'igst_amount', label: 'IGST' },
+  { id: 'amount', label: 'Amount' },
+  { id: 'resource', label: 'Resource ID' },
+  { id: 'resource_variant', label: 'Variant ID' },
+  { id: 'id', label: 'Line ID' },
+]
+
+const INV_COLUMN_IDS = INV_LINE_COLUMNS.map((c) => c.id)
+const INV_COLUMN_LABEL = Object.fromEntries(INV_LINE_COLUMNS.map((c) => [c.id, c.label]))
+const INV_MONEY_COLS = new Set([
+  'unit_price',
+  'discount_amount',
+  'taxable_value',
+  'cgst_amount',
+  'sgst_amount',
+  'igst_amount',
+  'amount',
+])
+const INV_DEFAULT_HIDDEN = new Set([
+  'line_type',
+  'lead_time',
+  'discount_percent',
+  'discount_amount',
+  'resource',
+  'resource_variant',
+  'id',
+])
+
+function loadInvColumnOrder() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(INV_LS_ORDER) || '[]')
+    if (!Array.isArray(raw) || !raw.length) return [...INV_COLUMN_IDS]
+    const allowed = new Set(INV_COLUMN_IDS)
+    const next = raw.filter((id) => allowed.has(id))
+    for (const id of INV_COLUMN_IDS) {
+      if (!next.includes(id)) next.push(id)
+    }
+    return next
+  } catch {
+    return [...INV_COLUMN_IDS]
+  }
+}
+
+function loadInvColumnVisibility() {
+  const base = Object.fromEntries(INV_COLUMN_IDS.map((id) => [id, !INV_DEFAULT_HIDDEN.has(id)]))
+  try {
+    const saved = JSON.parse(localStorage.getItem(INV_LS_VIS) || '{}')
+    if (!saved || typeof saved !== 'object') return base
+    for (const id of INV_COLUMN_IDS) {
+      if (typeof saved[id] === 'boolean') base[id] = saved[id]
+    }
+    return base
+  } catch {
+    return base
+  }
+}
+
+function reorderInvColumns(order, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return order
+  const next = order.filter((id) => id !== fromId)
+  const toIdx = next.indexOf(toId)
+  if (toIdx < 0) return order
+  next.splice(toIdx, 0, fromId)
+  return next
+}
+
+/** Strip leaked Wix UUIDs from variant labels like "Large / 1 / a006d96c-…". */
+function cleanVariantLabel(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  const parts = s
+    .split(/\s*\/\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .filter((p) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p))
+    .filter((p) => p !== '1')
+  return parts.length ? parts.join(' / ') : s
+}
+
+function invCellText(row, colId) {
+  if (!row) return ''
+  const raw = row[colId]
+  if (raw == null || raw === '') return '—'
+  if (INV_MONEY_COLS.has(colId)) {
+    const n = Number(raw)
+    return Number.isFinite(n) ? n.toFixed(2) : String(raw)
+  }
+  if (colId === 'quantity' || colId === 'discount_percent' || colId === 'gst_rate') {
+    const n = Number(raw)
+    return Number.isFinite(n) ? String(n) : String(raw)
+  }
+  if (colId === 'resource_variant_label') return cleanVariantLabel(raw) || '—'
+  return String(raw)
+}
+
+function invCellDisplay(row, colId) {
+  const text = invCellText(row, colId)
+  if (INV_MONEY_COLS.has(colId) && text !== '—') return moneyFixed(text)
+  return text
+}
+
+function resourceSelectValue(r) {
+  if (!r) return ''
+  return `${r.source}:${r.id}`
+}
+
+function parseResourceSelectValue(value) {
+  const raw = String(value || '')
+  const idx = raw.indexOf(':')
+  if (idx < 0) return { source: 'custom', id: raw }
+  return { source: raw.slice(0, idx), id: raw.slice(idx + 1) }
+}
+
+function moneyFixed(n) {
+  return `₹${(Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+function resourceOptionLabel(r) {
+  if (!r) return ''
+  const bits = [r.name]
+  if (r.price !== '' && r.price != null) bits.push(money(r.price))
+  if (r.variantsCount > 0 || (r.variants && r.variants.length)) bits.push('has sizes')
+  return bits.join(' · ')
+}
+
+function variantChoiceLabel(v) {
+  if (v?.label) return v.label
+  const fromOptions =
+    v?.option_values && typeof v.option_values === 'object'
+      ? Object.values(v.option_values).filter(Boolean).join(' / ')
+      : ''
+  if (fromOptions) return fromOptions
+  return (
+    (v?.choices || []).map((c) => c.choiceName || c.optionName).filter(Boolean).join(' / ') ||
+    (v?.choices || []).map((c) => `${c.optionName}: ${c.choiceName}`).join(' · ') ||
+    'Default'
+  )
+}
+
+const tabBtn = (active) =>
+  `rounded-md px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+    active ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+  }`
+
+export default function ResourceBooking() {
+  const [tab, setTab] = useState('daily')
+  const [maps, setMaps] = useState([])
+  const [mapsLoading, setMapsLoading] = useState(false)
+  const [resources, setResources] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [banner, setBanner] = useState(null)
+  const [filterDate, setFilterDate] = useState(todayISO())
+  const [modalOpen, setModalOpen] = useState(false)
+  const [savingMap, setSavingMap] = useState(false)
+  const [form, setForm] = useState(EMPTY_MAP)
+  const [formError, setFormError] = useState('')
+  const [variants, setVariants] = useState([])
+  const [wixDetail, setWixDetail] = useState(null)
+  const [variantsLoading, setVariantsLoading] = useState(false)
+  const [dailyColumnOrder, setDailyColumnOrder] = useState(loadDailyColumnOrder)
+  const [dailyColumnVisibility, setDailyColumnVisibility] = useState(loadDailyColumnVisibility)
+  const [showDailyColumnChooser, setShowDailyColumnChooser] = useState(false)
+  const [dragDailyColId, setDragDailyColId] = useState(null)
+  const [dailyExportError, setDailyExportError] = useState('')
+  const [importOpen, setImportOpen] = useState(false)
+  const [importFile, setImportFile] = useState(null)
+  const [importError, setImportError] = useState('')
+  const [importInfo, setImportInfo] = useState('')
+  const importFileRef = useRef(null)
+  const dailyChooserRef = useRef(null)
+  const [invoiceLoading, setInvoiceLoading] = useState(false)
+  const [invoiceData, setInvoiceData] = useState(null)
+  const [issuing, setIssuing] = useState(false)
+  const [invColumnOrder, setInvColumnOrder] = useState(loadInvColumnOrder)
+  const [invColumnVisibility, setInvColumnVisibility] = useState(loadInvColumnVisibility)
+  const [showInvColumnChooser, setShowInvColumnChooser] = useState(false)
+  const [dragInvColId, setDragInvColId] = useState(null)
+  const [invExportError, setInvExportError] = useState('')
+  const invChooserRef = useRef(null)
+
+  const [patients, setPatients] = useState([])
+  const [patientSearch, setPatientSearch] = useState('')
+  const [patientNext, setPatientNext] = useState(null)
+  const [patientPage, setPatientPage] = useState(1)
+  const [patientsLoading, setPatientsLoading] = useState(false)
+
+  const [invoiceMonth, setInvoiceMonth] = useState(monthValue())
+  const [invoicePatient, setInvoicePatient] = useState(null)
+  const [pdfOpen, setPdfOpen] = useState(false)
+  const [pdfDraft, setPdfDraft] = useState({
+    logoUrl: '/logoVaishnavi.png',
+    logoFileName: '',
+    orgName: ORG_NAME,
+    email: SITE_EMAIL,
+    phone: SITE_PHONE_DISPLAY,
+    gstin: '',
+    invoiceNumber: '',
+    ref: '',
+    due: '',
+    notes: '',
+    terms: 'Payment due on receipt.',
+  })
+  const logoFileInputRef = useRef(null)
+
+  const onPdfLogoUpload = (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (!String(file.type || '').startsWith('image/')) {
+      setInvExportError('Choose an image file (PNG, JPG, or WebP).')
+      return
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setInvExportError('Logo must be under 2 MB.')
+      return
+    }
+    setInvExportError('')
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      if (!dataUrl) {
+        setInvExportError('Could not read the logo file.')
+        return
+      }
+      setPdfDraft((d) => ({
+        ...d,
+        logoUrl: dataUrl,
+        logoFileName: file.name || 'logo',
+      }))
+    }
+    reader.onerror = () => setInvExportError('Could not read the logo file.')
+    reader.readAsDataURL(file)
+  }
+
+  const resetPdfLogo = () => {
+    setPdfDraft((d) => ({
+      ...d,
+      logoUrl: '/logoVaishnavi.png',
+      logoFileName: '',
+    }))
+    if (logoFileInputRef.current) logoFileInputRef.current.value = ''
+  }
+
+  const loadMapsForDate = useCallback(async (date) => {
+    if (!date) {
+      setMaps([])
+      return
+    }
+    setMapsLoading(true)
+    try {
+      const data = await listPatientResources({ page: 1, pageSize: 100, date, ordering: '-date' })
+      setMaps(data.results || [])
+    } catch (err) {
+      setMaps([])
+      setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load mappings.') })
+    } finally {
+      setMapsLoading(false)
+    }
+  }, [])
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const [wix, catalog, patientPage1] = await Promise.all([
+        listProducts({ limit: 250 }).catch(() => ({ products: [] })),
+        listCatalogResourcesDropdown().catch(() => []),
+        fetchPatientsPage({ page: 1, pageSize: 40 }).catch(() => ({ items: [], next: null, page: 1 })),
+      ])
+      const wixRows = (wix?.products || []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        price: p.price || '',
+        source: 'wix',
+        variants: [],
+        variantsCount: p.variantsCount || 0,
+        hasVariants: (p.variantsCount || 0) > 0,
+      }))
+      const customRows = (catalog || []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        price: r.price || r.rentPrice || '',
+        source: 'custom',
+        variants: r.variants || [],
+        variantsCount: r.variants?.length || (r.hasVariants ? 1 : 0),
+        hasVariants: r.hasVariants,
+      }))
+      // Zoho list empty until Zoho catalog is wired
+      setResources([...wixRows, ...customRows])
+      setPatients(patientPage1.items || [])
+      setPatientNext(patientPage1.next)
+      setPatientPage(1)
+    } catch (err) {
+      setError(friendlyCareResourcesError(err, 'Could not load resource booking data.'))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  useEffect(() => {
+    if (tab === 'daily') loadMapsForDate(filterDate)
+  }, [tab, filterDate, loadMapsForDate])
+
+  useEffect(() => {
+    if (!banner) return undefined
+    const t = setTimeout(() => setBanner(null), 4000)
+    return () => clearTimeout(t)
+  }, [banner])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DAILY_LS_ORDER, JSON.stringify(dailyColumnOrder))
+    } catch {
+      /* ignore */
+    }
+  }, [dailyColumnOrder])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DAILY_LS_VIS, JSON.stringify(dailyColumnVisibility))
+    } catch {
+      /* ignore */
+    }
+  }, [dailyColumnVisibility])
+
+  useEffect(() => {
+    if (!showDailyColumnChooser) return undefined
+    const onDoc = (e) => {
+      if (dailyChooserRef.current && !dailyChooserRef.current.contains(e.target)) {
+        setShowDailyColumnChooser(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setShowDailyColumnChooser(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [showDailyColumnChooser])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INV_LS_ORDER, JSON.stringify(invColumnOrder))
+    } catch {
+      /* ignore */
+    }
+  }, [invColumnOrder])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INV_LS_VIS, JSON.stringify(invColumnVisibility))
+    } catch {
+      /* ignore */
+    }
+  }, [invColumnVisibility])
+
+  useEffect(() => {
+    if (!showInvColumnChooser) return undefined
+    const onDoc = (e) => {
+      if (invChooserRef.current && !invChooserRef.current.contains(e.target)) {
+        setShowInvColumnChooser(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setShowInvColumnChooser(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [showInvColumnChooser])
+
+  const dailyVisibleColumns = useMemo(
+    () =>
+      dailyColumnOrder.filter(
+        (id) => id === 'actions' || dailyColumnVisibility[id] !== false
+      ),
+    [dailyColumnOrder, dailyColumnVisibility]
+  )
+
+  const invVisibleColumns = useMemo(
+    () => invColumnOrder.filter((id) => invColumnVisibility[id] !== false),
+    [invColumnOrder, invColumnVisibility]
+  )
+
+  const dailyExportColumnIds = useMemo(
+    () => dailyVisibleColumns.filter((id) => id !== 'actions'),
+    [dailyVisibleColumns]
+  )
+
+  const dailyRows = useMemo(
+    () =>
+      [...maps].sort((a, b) => {
+        const byDate = String(b.date || '').localeCompare(String(a.date || ''))
+        if (byDate) return byDate
+        return String(b.id ?? '').localeCompare(String(a.id ?? ''))
+      }),
+    [maps]
+  )
+
+  const exportDailyPdf = useCallback(() => {
+    if (!dailyExportColumnIds.length) {
+      setDailyExportError('Keep at least one data column visible before exporting.')
+      return
+    }
+    if (!dailyRows.length) {
+      setDailyExportError('No mappings to export for this date.')
+      return
+    }
+    setDailyExportError('')
+    const printWindow = window.open('', '_blank', 'width=1100,height=800')
+    if (!printWindow) {
+      setDailyExportError('Unable to open print window. Please allow popups.')
+      return
+    }
+    const headers = dailyExportColumnIds
+      .map((id) => `<th>${escapeHtml(DAILY_COLUMN_LABEL[id] || id)}</th>`)
+      .join('')
+    const rowsHtml = dailyRows
+      .map((row) => {
+        const cells = dailyExportColumnIds
+          .map((id) => `<td>${escapeHtml(dailyCellText(row, id))}</td>`)
+          .join('')
+        return `<tr>${cells}</tr>`
+      })
+      .join('')
+    printWindow.document.write(`
+      <html>
+        <head>
+          <title>Daily resource mappings</title>
+          <style>
+            body { font-family: Arial, sans-serif; padding: 24px; color: #0f172a; }
+            h2 { margin: 0 0 8px; font-size: 18px; }
+            p { margin: 0 0 16px; color: #475569; font-size: 12px; }
+            table { width: 100%; border-collapse: collapse; font-size: 11px; }
+            th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+            th { background: #f1f5f9; font-weight: 700; }
+          </style>
+        </head>
+        <body>
+          <h2>Daily resource mappings — ${escapeHtml(filterDate)}</h2>
+          <p>${dailyRows.length} row(s) · ${dailyExportColumnIds.length} column(s)</p>
+          <table>
+            <thead><tr>${headers}</tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </body>
+      </html>
+    `)
+    printWindow.document.close()
+    printWindow.focus()
+    printWindow.print()
+  }, [dailyExportColumnIds, dailyRows, filterDate])
+
+  const exportDailyExcel = useCallback(() => {
+    if (!dailyExportColumnIds.length) {
+      setDailyExportError('Keep at least one data column visible before exporting.')
+      return
+    }
+    if (!dailyRows.length) {
+      setDailyExportError('No mappings to export for this date.')
+      return
+    }
+    setDailyExportError('')
+    try {
+      const headerRow = dailyExportColumnIds.map((id) => DAILY_COLUMN_LABEL[id] || id)
+      const dataRows = dailyRows.map((row) =>
+        dailyExportColumnIds.map((id) => {
+          const text = dailyCellText(row, id)
+          if (text === '—') return ''
+          if (DAILY_MONEY_COLS.has(id) || id === 'quantity' || id === 'discount_percent' || id === 'gst_rate') {
+            const n = Number(text)
+            return Number.isFinite(n) ? n : text
+          }
+          return text
+        })
+      )
+      const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
+      const workbook = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Daily mappings')
+      XLSX.writeFile(workbook, `resource-mappings-${filterDate}.xlsx`)
+    } catch (e) {
+      setDailyExportError(e?.message || 'Unable to export Excel file.')
+    }
+  }, [dailyExportColumnIds, dailyRows, filterDate])
+
+  const openImportModal = useCallback(() => {
+    setImportFile(null)
+    setImportError('')
+    setImportInfo('')
+    if (importFileRef.current) importFileRef.current.value = ''
+    setImportOpen(true)
+  }, [])
+
+  const closeImportModal = useCallback(() => {
+    setImportOpen(false)
+    setImportFile(null)
+    setImportError('')
+    setImportInfo('')
+    if (importFileRef.current) importFileRef.current.value = ''
+  }, [])
+
+  const onImportFilePick = useCallback((e) => {
+    const next = e.target.files?.[0] || null
+    setImportError('')
+    setImportInfo('')
+    if (!next) {
+      setImportFile(null)
+      return
+    }
+    if (!isResourceImportExcelFile(next)) {
+      setImportFile(null)
+      setImportError('Please choose an Excel file (.xlsx or .xls).')
+      e.target.value = ''
+      return
+    }
+    setImportFile(next)
+  }, [])
+
+  const onImportExcel = useCallback(() => {
+    if (!importFile) {
+      setImportError('Choose an Excel file to import.')
+      return
+    }
+    setImportError('')
+    // API endpoint still in progress — UI only for now.
+    setImportInfo(
+      'Import API is still in progress. Your file is ready in the UI; upload will be wired when the endpoint is available.'
+    )
+  }, [importFile])
+
+  const searchPatients = useCallback(async (q) => {
+    setPatientSearch(q)
+    setPatientsLoading(true)
+    try {
+      const data = await fetchPatientsPage({ page: 1, pageSize: 40, search: q })
+      setPatients(data.items)
+      setPatientNext(data.next)
+      setPatientPage(1)
+    } catch {
+      /* keep */
+    } finally {
+      setPatientsLoading(false)
+    }
+  }, [])
+
+  const loadMorePatients = useCallback(async () => {
+    if (!patientNext || patientsLoading) return
+    setPatientsLoading(true)
+    try {
+      const nextPage = patientPage + 1
+      const data = await fetchPatientsPage({ page: nextPage, pageSize: 40, search: patientSearch })
+      setPatients((prev) => [...prev, ...data.items])
+      setPatientNext(data.next)
+      setPatientPage(nextPage)
+    } catch {
+      /* ignore */
+    } finally {
+      setPatientsLoading(false)
+    }
+  }, [patientNext, patientsLoading, patientPage, patientSearch])
+
+  const invoiceLines = useMemo(() => {
+    if (Array.isArray(invoiceData?.items) && invoiceData.items.length) {
+      return invoiceData.items.map((it, idx) => {
+        const variantLabel = cleanVariantLabel(
+          it.resource_variant_label || it.specification || ''
+        )
+        const qty = Number(it.quantity ?? it.qty) || 0
+        const rate = Number(it.unit_price ?? it.rate) || 0
+        const amount = Number(it.amount ?? it.total) || 0
+        return {
+          ...it,
+          id: it.id || `line-${idx}`,
+          position: it.position ?? idx + 1,
+          line_type: it.line_type || 'resource',
+          kind: it.line_type || 'resource',
+          resource: it.resource ?? '',
+          resource_name: it.resource_name || '',
+          resource_variant: it.resource_variant ?? '',
+          resource_variant_label: variantLabel,
+          date: it.date || '',
+          description: it.description || '',
+          itemName: it.description || it.resource_name || it.name || 'Item',
+          specification: it.specification || '',
+          hsn_sac: it.hsn_sac || '9993',
+          lead_time: it.lead_time || '',
+          quantity: it.quantity ?? qty,
+          qty,
+          uom: it.uom || 'PCS',
+          unit_price: rate,
+          rate,
+          discount_percent: Number(it.discount_percent) || 0,
+          discount_amount: Number(it.discount_amount) || 0,
+          gst_rate: Number(it.gst_rate) || 0,
+          gstRate: Number(it.gst_rate) || 0,
+          taxable_value: Number(it.taxable_value) || 0,
+          cgst_amount: Number(it.cgst_amount) || 0,
+          sgst_amount: Number(it.sgst_amount) || 0,
+          igst_amount: Number(it.igst_amount) || 0,
+          amount,
+          resourceName: it.resource_name || it.description || '',
+          variantLabel,
+        }
+      })
+    }
+    return []
+  }, [invoiceData])
+
+  const invoiceTotal = useMemo(() => {
+    if (invoiceData?.total_amount != null) return Number(invoiceData.total_amount) || 0
+    if (invoiceData?.total != null) return Number(invoiceData.total) || 0
+    return invoiceLines.reduce((s, l) => s + (Number(l.amount) || 0), 0)
+  }, [invoiceData, invoiceLines])
+
+  const loadMonthEndInvoice = useCallback(async () => {
+    if (!invoicePatient?.id || !invoiceMonth) {
+      setInvoiceData(null)
+      return
+    }
+    setInvoiceLoading(true)
+    try {
+      const { year, month } = monthParts(invoiceMonth)
+      const data = await getMonthEndResourceInvoice({
+        patient: invoicePatient.id,
+        year,
+        month,
+        billingMonth: invoiceMonth,
+      })
+      setInvoiceData(data)
+    } catch (err) {
+      setInvoiceData(null)
+      setBanner({
+        type: 'error',
+        text: friendlyCareResourcesError(err, 'No month-end resource invoice for this patient.'),
+      })
+    } finally {
+      setInvoiceLoading(false)
+    }
+  }, [invoicePatient, invoiceMonth])
+
+  useEffect(() => {
+    if (tab === 'invoice' && invoicePatient?.id) loadMonthEndInvoice()
+  }, [tab, invoicePatient, invoiceMonth, loadMonthEndInvoice])
+
+  const openMapModal = () => {
+    setForm({ ...EMPTY_MAP, date: filterDate || todayISO(), resourceSource: 'custom' })
+    setFormError('')
+    setVariants([])
+    setWixDetail(null)
+    setModalOpen(true)
+  }
+
+  const resourcesForSource = useMemo(
+    () => resources.filter((r) => r.source === form.resourceSource),
+    [resources, form.resourceSource]
+  )
+
+  const selectedResource = useMemo(
+    () =>
+      resources.find(
+        (r) => r.source === form.resourceSource && String(r.id) === String(form.resourceId)
+      ),
+    [resources, form.resourceSource, form.resourceId]
+  )
+
+  const setMapSource = (source) => {
+    setForm((prev) => ({
+      ...prev,
+      resourceSource: source,
+      resourceId: '',
+      resourceName: '',
+      variantId: '',
+      variantLabel: '',
+      rate: '',
+    }))
+    setVariants([])
+    setWixDetail(null)
+    setFormError('')
+  }
+
+  const unitRate = Number(form.rate) || Number(selectedResource?.price) || 0
+  const qtyNum = Number(form.qty) || 0
+  const subtotal = qtyNum * unitRate
+  const totals = useMemo(() => {
+    const isIgst = form.gstType === 'igst'
+    const rateVal = Number(form.gstRateValue) || 0
+    const cgstRate = isIgst ? 0 : rateVal
+    const sgstRate = isIgst ? 0 : rateVal
+    const igstRate = isIgst ? rateVal : 0
+    const cgstAmt = (subtotal * cgstRate) / 100
+    const sgstAmt = (subtotal * sgstRate) / 100
+    const igstAmt = (subtotal * igstRate) / 100
+    const tax = cgstAmt + sgstAmt + igstAmt
+    return {
+      subtotal,
+      cgstRate,
+      sgstRate,
+      igstRate,
+      cgstAmt,
+      sgstAmt,
+      igstAmt,
+      tax,
+      gstRate: isIgst ? igstRate : cgstRate + sgstRate,
+      total: subtotal + tax,
+    }
+  }, [subtotal, form.gstType, form.gstRateValue])
+
+  const onResourcePick = async (r) => {
+    if (!r) return
+    setForm((prev) => ({
+      ...prev,
+      resourceSource: r.source || prev.resourceSource,
+      resourceId: r.id,
+      resourceName: r.name || '',
+      rate: '',
+      variantId: '',
+      variantLabel: '',
+    }))
+    setVariants([])
+    setWixDetail(null)
+    setVariantsLoading(true)
+    try {
+      let list = []
+      if (r.source === 'wix') {
+        const detail = await getProduct(r.id)
+        setWixDetail(detail)
+        list = Array.isArray(detail?.variants) ? detail.variants : []
+        if (list.length === 0 && detail?.price != null) {
+          setForm((prev) => ({ ...prev, rate: String(detail.price) }))
+        }
+      } else if (r.source === 'custom') {
+        list =
+          Array.isArray(r.variants) && r.variants.length
+            ? r.variants
+            : await listResourceVariants(r.id).catch(() => [])
+      } else {
+        // Zoho — not wired yet
+        list = []
+      }
+
+      setVariants(list)
+      if (list.length === 0) {
+        setForm((prev) => ({
+          ...prev,
+          rate: r.price != null && r.price !== '' ? String(r.price) : prev.rate,
+        }))
+      } else if (list.length === 1) {
+        const v = list[0]
+        setForm((prev) => ({
+          ...prev,
+          variantId: v.id || '0',
+          variantLabel: variantChoiceLabel(v),
+          rate: v.price != null ? String(v.price) : String(r.price || ''),
+        }))
+      } else {
+        setForm((prev) => ({ ...prev, rate: '' }))
+      }
+    } catch {
+      setVariants([])
+      setForm((prev) => ({
+        ...prev,
+        rate: r.price != null && r.price !== '' ? String(r.price) : '',
+      }))
+    } finally {
+      setVariantsLoading(false)
+    }
+  }
+
+  const onPickVariant = (v, idx) => {
+    const id = v.id != null ? String(v.id) : String(idx)
+    setForm((prev) => ({
+      ...prev,
+      variantId: id,
+      variantLabel: variantChoiceLabel(v),
+      rate: v.price != null ? String(v.price) : prev.rate,
+    }))
+  }
+
+  const onSaveMap = async (e) => {
+    e?.preventDefault?.()
+    if (!form.patientId) {
+      setFormError('Select a patient.')
+      return
+    }
+    if (!form.resourceId) {
+      setFormError('Select a resource.')
+      return
+    }
+    if (variants.length > 0 && !form.variantId) {
+      setFormError('Select a size / variant.')
+      return
+    }
+    const qty = Number(form.qty) || 0
+    const rate = unitRate
+    if (qty <= 0) {
+      setFormError('Quantity must be greater than zero.')
+      return
+    }
+    if (!rate) {
+      setFormError('Rate is required.')
+      return
+    }
+    if (form.resourceSource === 'zoho') {
+      setFormError('Zoho catalog is not wired yet. Pick a Wix or Custom API resource.')
+      return
+    }
+
+    setSavingMap(true)
+    setFormError('')
+    try {
+      const sourceLabel =
+        form.resourceSource === 'wix' ? 'Wix' : form.resourceSource === 'zoho' ? 'Zoho' : 'Custom API'
+      const itemName = selectedResource?.name || form.resourceName || 'Resource'
+
+      let productDetail = wixDetail
+      if (form.resourceSource === 'wix' && !productDetail) {
+        productDetail = await getProduct(form.resourceId).catch(() => null)
+      }
+
+      const pks = await resolveBillingResourcePks({
+        source: form.resourceSource,
+        resourceId: form.resourceId,
+        variantId: form.variantId || null,
+        resourceName: itemName,
+        variantLabel: form.variantLabel || '',
+        unitPrice: rate,
+        wixProduct: productDetail,
+      })
+
+      await createPatientResource({
+        patient: form.patientId,
+        date: form.date || todayISO(),
+        resource: pks.resource,
+        resource_variant: pks.resource_variant,
+        quantity: qty,
+        uom: String(form.uom || 'Pcs').toUpperCase() === 'PCS' ? 'PCS' : form.uom || 'PCS',
+        unit_price: rate,
+        discount_percent: 0,
+        gst_rate: totals.gstRate,
+        cgst_rate: totals.cgstRate,
+        sgst_rate: totals.sgstRate,
+        igst_rate: totals.igstRate,
+        hsn_sac: '9993',
+        specification: [sourceLabel, form.variantLabel].filter(Boolean).join(' · '),
+        description: form.note?.trim() ? `${itemName} — ${form.note.trim()}` : `[${sourceLabel}] ${itemName}`,
+      })
+      setModalOpen(false)
+      setBanner({ type: 'success', text: `Mapped ${sourceLabel} resource to patient.` })
+      await loadMapsForDate(form.date || filterDate)
+    } catch (err) {
+      setFormError(
+        friendlyCareResourcesError(
+          err,
+          form.resourceSource === 'wix'
+            ? 'Could not save Wix mapping (sync to catalog / billing failed).'
+            : 'Could not save mapping.'
+        )
+      )
+    } finally {
+      setSavingMap(false)
+    }
+  }
+
+  const removeMap = async (id) => {
+    try {
+      await deletePatientResource(id)
+      setBanner({ type: 'success', text: 'Mapping removed.' })
+      await loadMapsForDate(filterDate)
+    } catch (err) {
+      setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not delete mapping.') })
+    }
+  }
+
+  const openPdfEditor = () => {
+    if (!invoicePatient) return
+    const code = invoicePatient.code || invoicePatient.id
+    const periodStart =
+      invoiceData?.billing_period?.period_start ||
+      String(invoiceData?.period_start || '').slice(0, 10)
+    const periodEnd =
+      invoiceData?.billing_period?.period_end ||
+      String(invoiceData?.period_end || '').slice(0, 10)
+    setPdfDraft((d) => ({
+      ...d,
+      invoiceNumber: invoiceData?.invoice_number || `RESINV-${invoiceMonth}-${code}`,
+      due: invoiceData?.due_date || monthEndDate(invoiceMonth),
+      gstin: invoiceData?.gstin || d.gstin,
+      notes: invoiceData?.notes != null && invoiceData.notes !== '' ? invoiceData.notes : d.notes,
+      terms: invoiceData?.terms != null && invoiceData.terms !== '' ? invoiceData.terms : d.terms,
+      ref: periodStart && periodEnd ? `${periodStart} → ${periodEnd}` : d.ref,
+    }))
+    setPdfOpen(true)
+  }
+
+  const printMonthEndInvoice = useCallback(() => {
+    if (!invoicePatient || !invoiceLines.length) return
+    const opened = openResourceInvoicePrint({
+      org: {
+        name: pdfDraft.orgName,
+        logoUrl: pdfDraft.logoUrl,
+        email: pdfDraft.email,
+        phone: pdfDraft.phone,
+        gstin: pdfDraft.gstin || invoiceData?.gstin,
+      },
+      invoice: {
+        number: pdfDraft.invoiceNumber,
+        date: invoiceData?.issue_date || monthEndDate(invoiceMonth),
+        due: pdfDraft.due,
+        status: invoiceData?.status || '',
+        period: pdfDraft.ref,
+      },
+      billTo: {
+        name: invoiceData?.patient_name || invoiceData?.customer_name || invoicePatient?.name,
+        code: invoicePatient?.code || invoiceData?.patient,
+        email: invoiceData?.buyer_email || '',
+        address: invoiceData?.address || '',
+        state: invoiceData?.state || '',
+        state_code: invoiceData?.state_code || '',
+        gstin: invoiceData?.gstin || '',
+      },
+      lines: invoiceLines,
+      columns: RESOURCE_INVOICE_PRINT_COLUMNS,
+      totals: {
+        subtotal: invoiceData?.subtotal,
+        taxable_amount: invoiceData?.taxable_amount,
+        cgst_amount: invoiceData?.cgst_amount,
+        sgst_amount: invoiceData?.sgst_amount,
+        igst_amount: invoiceData?.igst_amount,
+        tax_amount: invoiceData?.tax_amount,
+        paid_amount: invoiceData?.paid_amount,
+        remaining_amount: invoiceData?.remaining_amount,
+        total_amount: invoiceTotal,
+      },
+      notes: pdfDraft.notes,
+      terms: pdfDraft.terms,
+      statusLabel: 'Resource booking invoice',
+    })
+    if (!opened) {
+      setInvExportError('Unable to open print window. Please allow popups for this site.')
+    }
+  }, [invoicePatient, invoiceLines, pdfDraft, invoiceData, invoiceMonth, invoiceTotal])
+
+  const onIssueMonthEnd = async () => {
+    if (!invoicePatient?.id || !invoiceMonth) return
+    setIssuing(true)
+    try {
+      await issueMonthEndResourceInvoice({
+        patient: invoicePatient.id,
+        billingMonth: invoiceMonth,
+      })
+      setBanner({ type: 'success', text: 'Month-end resource invoice issued.' })
+      await loadMonthEndInvoice()
+    } catch (err) {
+      setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not issue invoice.') })
+    } finally {
+      setIssuing(false)
+    }
+  }
+
+  const exportInvoiceExcel = () => {
+    if (!invoicePatient) return
+    if (!invVisibleColumns.length) {
+      setInvExportError('Keep at least one column visible before exporting.')
+      return
+    }
+    if (!invoiceLines.length) {
+      setInvExportError('No invoice lines to export.')
+      return
+    }
+    setInvExportError('')
+    try {
+      const headerRow = invVisibleColumns.map((id) => INV_COLUMN_LABEL[id] || id)
+      const dataRows = invoiceLines.map((l) =>
+        invVisibleColumns.map((id) => {
+          const text = invCellText(l, id)
+          if (text === '—') return ''
+          if (INV_MONEY_COLS.has(id) || id === 'quantity' || id === 'discount_percent' || id === 'gst_rate') {
+            const n = Number(text)
+            return Number.isFinite(n) ? n : text
+          }
+          return text
+        })
+      )
+      const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
+      const workbook = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Month-end invoice')
+      const code = invoicePatient.code || invoicePatient.id
+      XLSX.writeFile(workbook, `resource-invoice-${code}-${invoiceMonth}.xlsx`)
+    } catch (e) {
+      setInvExportError(e?.message || 'Unable to export Excel file.')
+    }
+  }
+
+  if (loading) return <LoadingState label="Loading resource booking…" />
+  if (error) return <ErrorState message={error} onRetry={load} />
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <PageHeader
+        eyebrow="Billing · Patient resources"
+        title="Resource Booking"
+        description="Map Wix, Zoho, or Custom API resources to patients · month-end via resource invoices"
+      />
+
+      {banner ? (
+        <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>
+      ) : null}
+
+      <div className="inline-flex w-fit flex-wrap gap-1" role="tablist" aria-label="Resource booking views">
+        <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => setTab('daily')}>
+          Daily mapping
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'invoice'}
+          className={tabBtn(tab === 'invoice')}
+          onClick={() => setTab('invoice')}
+        >
+          Month-end invoice
+        </button>
+      </div>
+
+      {tab === 'daily' ? (
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white p-2">
+            <div className="w-full max-w-[11rem]">
+              <label htmlFor="rb-date" className={labelClass}>
+                Date
+              </label>
+              <input
+                id="rb-date"
+                type="date"
+                value={filterDate}
+                onChange={(e) => {
+                  setFilterDate(e.target.value)
+                  setDailyExportError('')
+                }}
+                className={fieldClass}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={openMapModal}
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            >
+              <FiPlus className="h-4 w-4" aria-hidden />
+              Map resource
+            </button>
+            <div className="relative" ref={dailyChooserRef}>
+              <button
+                type="button"
+                onClick={() => setShowDailyColumnChooser((prev) => !prev)}
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                aria-expanded={showDailyColumnChooser}
+                aria-haspopup="dialog"
+              >
+                Column Chooser
+              </button>
+              {showDailyColumnChooser ? (
+                <div
+                  className="absolute left-0 top-full z-50 mt-1 max-h-72 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
+                  role="dialog"
+                  aria-label="Column chooser"
+                >
+                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Columns
+                  </p>
+                  <div className="space-y-0.5">
+                    {dailyColumnOrder
+                      .filter((id) => id !== 'actions')
+                      .map((colId) => (
+                        <label
+                          key={colId}
+                          className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={dailyColumnVisibility[colId] !== false}
+                            onChange={() =>
+                              setDailyColumnVisibility((prev) => ({
+                                ...prev,
+                                [colId]: !(prev[colId] !== false),
+                              }))
+                            }
+                          />
+                          <span>{DAILY_COLUMN_LABEL[colId] || colId}</span>
+                        </label>
+                      ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={openImportModal}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                <FiUpload className="h-3.5 w-3.5" aria-hidden />
+                Import Excel
+              </button>
+              <button
+                type="button"
+                onClick={exportDailyPdf}
+                disabled={mapsLoading || dailyRows.length === 0}
+                className="rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                Export PDF
+              </button>
+              <button
+                type="button"
+                onClick={exportDailyExcel}
+                disabled={mapsLoading || dailyRows.length === 0}
+                className="rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                Export Excel
+              </button>
+            </div>
+          </div>
+
+          {dailyExportError ? (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
+              {dailyExportError}
+            </div>
+          ) : null}
+
+          {mapsLoading ? (
+            <div className="rounded-xl border border-slate-200 py-10 text-center text-sm text-slate-500">
+              <span className="inline-flex items-center gap-2">
+                <FiLoader className="h-4 w-4 animate-spin" aria-hidden />
+                Loading mappings…
+              </span>
+            </div>
+          ) : dailyRows.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 py-14 text-center text-sm text-slate-500">
+              No mappings for this date.
+            </div>
+          ) : (
+            <div
+              className={`min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white ${
+                showDailyColumnChooser || dailyRows.length <= 3 ? 'min-h-[12rem]' : ''
+              }`}
+            >
+              <table className="w-full min-w-max border-collapse text-[11px] text-slate-700">
+                <thead className="bg-slate-100">
+                  <tr>
+                    {dailyVisibleColumns.map((colId) => {
+                      const locked = colId === 'actions'
+                      return (
+                        <th
+                          key={colId}
+                          draggable={!locked}
+                          onDragStart={
+                            locked
+                              ? undefined
+                              : (e) => {
+                                  setDragDailyColId(colId)
+                                  e.dataTransfer.effectAllowed = 'move'
+                                }
+                          }
+                          onDragEnd={() => setDragDailyColId(null)}
+                          onDragOver={
+                            locked
+                              ? undefined
+                              : (e) => {
+                                  if (!dragDailyColId || dragDailyColId === colId) return
+                                  e.preventDefault()
+                                  e.dataTransfer.dropEffect = 'move'
+                                }
+                          }
+                          onDrop={
+                            locked
+                              ? undefined
+                              : (e) => {
+                                  e.preventDefault()
+                                  setDailyColumnOrder((prev) =>
+                                    reorderDailyColumns(prev, dragDailyColId, colId)
+                                  )
+                                  setDragDailyColId(null)
+                                }
+                          }
+                          className={`whitespace-nowrap px-1.5 py-1.5 text-left font-semibold text-slate-800 ${
+                            locked ? '' : 'cursor-grab active:cursor-grabbing'
+                          } ${dragDailyColId === colId ? 'bg-indigo-50' : ''}`}
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            {!locked ? (
+                              <span className="text-slate-400" aria-hidden>
+                                ⋮
+                              </span>
+                            ) : null}
+                            {DAILY_COLUMN_LABEL[colId] || colId}
+                          </span>
+                        </th>
+                      )
+                    })}
+                  </tr>
+                </thead>
+                <tbody>
+                  {dailyRows.map((row) => (
+                    <tr key={row.id} className="border-t border-slate-100 hover:bg-slate-50/80">
+                      {dailyVisibleColumns.map((colId) => (
+                        <td
+                          key={colId}
+                          className={`max-w-[14rem] truncate px-1.5 py-1.5 align-middle ${
+                            DAILY_MONEY_COLS.has(colId) ? 'tabular-nums' : ''
+                          }`}
+                          title={colId === 'actions' ? undefined : dailyCellText(row, colId)}
+                        >
+                          {colId === 'actions' ? (
+                            <button
+                              type="button"
+                              onClick={() => removeMap(row.id)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-rose-600 hover:bg-rose-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                              aria-label={`Remove mapping for ${row.patientName || row.patient_name || row.id}`}
+                            >
+                              <FiTrash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : colId === 'invoice_status' && row.invoice_status ? (
+                            <span
+                              className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                String(row.invoice_status).toUpperCase() === 'DRAFT'
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : String(row.invoice_status).toUpperCase() === 'ISSUED'
+                                    ? 'bg-emerald-50 text-emerald-800'
+                                    : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {row.invoice_status}
+                            </span>
+                          ) : (
+                            dailyCellDisplay(row, colId)
+                          )}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {!mapsLoading && dailyRows.length > 0 ? (
+            <p className="text-[10px] text-slate-500">
+              {dailyRows.length} mapping{dailyRows.length === 1 ? '' : 's'} · drag column headers to reorder ·
+              Column Chooser toggles visibility
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-full max-w-[12rem]">
+              <label htmlFor="rb-inv-month" className={labelClass}>
+                Month
+              </label>
+              <input
+                id="rb-inv-month"
+                type="month"
+                value={invoiceMonth}
+                onChange={(e) => setInvoiceMonth(e.target.value)}
+                className={fieldClass}
+              />
+            </div>
+            <div className="min-w-[14rem] flex-1">
+              <SearchPick
+                label="Patient"
+                required
+                value={invoicePatient?.id}
+                displayValue={invoicePatient?.name || ''}
+                options={patients}
+                loading={patientsLoading}
+                hasMore={Boolean(patientNext)}
+                onSearch={searchPatients}
+                onLoadMore={loadMorePatients}
+                onChange={(p) => setInvoicePatient(p)}
+                placeholder="Search patient"
+                getOptionLabel={(p) => p.name}
+                getOptionHint={(p) => String(p.code || '')}
+              />
+            </div>
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={!invoicePatient || invoiceLoading}
+              onClick={loadMonthEndInvoice}
+            >
+              {invoiceLoading ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+              Refresh
+            </button>
+            <div className="relative" ref={invChooserRef}>
+              <button
+                type="button"
+                onClick={() => setShowInvColumnChooser((prev) => !prev)}
+                disabled={!invoiceLines.length}
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                aria-expanded={showInvColumnChooser}
+              >
+                Column Chooser
+              </button>
+              {showInvColumnChooser ? (
+                <div
+                  className="absolute left-0 top-full z-50 mt-1 max-h-72 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
+                  role="dialog"
+                  aria-label="Column chooser"
+                >
+                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Columns
+                  </p>
+                  <div className="space-y-0.5">
+                    {invColumnOrder.map((colId) => (
+                      <label
+                        key={colId}
+                        className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={invColumnVisibility[colId] !== false}
+                          onChange={() =>
+                            setInvColumnVisibility((prev) => ({
+                              ...prev,
+                              [colId]: !(prev[colId] !== false),
+                            }))
+                          }
+                        />
+                        <span>{INV_COLUMN_LABEL[colId] || colId}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={!invoicePatient || !invoiceLines.length || issuing}
+              onClick={onIssueMonthEnd}
+            >
+              {issuing ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+              Issue
+            </button>
+            <button type="button" className={btnSecondary} disabled={!invoicePatient || !invoiceLines.length} onClick={openPdfEditor}>
+              PDF
+            </button>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={!invoicePatient || !invoiceLines.length}
+              onClick={exportInvoiceExcel}
+            >
+              Excel
+            </button>
+          </div>
+
+          {invExportError ? (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
+              {invExportError}
+            </div>
+          ) : null}
+
+          {!invoicePatient ? (
+            <EmptyState title="Select a patient…" description="Month-end invoice requires a patient first." />
+          ) : invoiceLoading ? (
+            <LoadingState label="Loading month-end invoice…" />
+          ) : invoiceLines.length === 0 ? (
+            <EmptyState
+              title={`No usage for this patient in ${invoiceMonth}.`}
+              description="Map resources on daily dates within this month to build the invoice."
+            />
+          ) : (
+            <div className="flex min-w-0 flex-col gap-3">
+              {invoiceData ? (
+                <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-white p-3 text-[11px] text-slate-700 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Invoice #</p>
+                    <p className="font-semibold text-slate-900">{invoiceData.invoice_number || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Status</p>
+                    <span
+                      className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        String(invoiceData.status || '').toUpperCase() === 'DRAFT'
+                          ? 'bg-amber-50 text-amber-800'
+                          : String(invoiceData.status || '').toUpperCase() === 'ISSUED'
+                            ? 'bg-emerald-50 text-emerald-800'
+                            : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      {invoiceData.status || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Patient</p>
+                    <p className="font-medium text-slate-900">{invoiceData.patient_name || invoicePatient?.name || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Period</p>
+                    <p>
+                      {(invoiceData.billing_period?.period_start || invoiceData.period_start || '').toString().slice(0, 10) || '—'}
+                      {' → '}
+                      {(invoiceData.billing_period?.period_end || invoiceData.period_end || '').toString().slice(0, 10) || '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Issue / Due</p>
+                    <p>
+                      {invoiceData.issue_date || '—'} / {invoiceData.due_date || '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">State</p>
+                    <p>
+                      {invoiceData.state || '—'}
+                      {invoiceData.state_code ? ` (${invoiceData.state_code})` : ''}
+                      {invoiceData.is_interstate ? ' · Interstate' : ''}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Subtotal</p>
+                    <p className="tabular-nums">{moneyFixed(invoiceData.subtotal)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Taxable</p>
+                    <p className="tabular-nums">{moneyFixed(invoiceData.taxable_amount)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">CGST / SGST / IGST</p>
+                    <p className="tabular-nums">
+                      {moneyFixed(invoiceData.cgst_amount)} / {moneyFixed(invoiceData.sgst_amount)} /{' '}
+                      {moneyFixed(invoiceData.igst_amount)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Tax</p>
+                    <p className="tabular-nums">{moneyFixed(invoiceData.tax_amount)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Paid / Remaining</p>
+                    <p className="tabular-nums">
+                      {moneyFixed(invoiceData.paid_amount)} / {moneyFixed(invoiceData.remaining_amount)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Total</p>
+                    <p className="text-sm font-bold tabular-nums text-slate-900">{moneyFixed(invoiceTotal)}</p>
+                  </div>
+                </div>
+              ) : null}
+
+              <div
+                className={`min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white ${
+                  showInvColumnChooser || invoiceLines.length <= 2 ? 'min-h-[12rem]' : ''
+                }`}
+              >
+                <table className="w-full min-w-max border-collapse text-left text-[11px] text-slate-700">
+                  <thead className="bg-slate-100">
+                    <tr>
+                      {invVisibleColumns.map((colId) => (
+                        <th
+                          key={colId}
+                          draggable
+                          onDragStart={(e) => {
+                            setDragInvColId(colId)
+                            e.dataTransfer.effectAllowed = 'move'
+                          }}
+                          onDragEnd={() => setDragInvColId(null)}
+                          onDragOver={(e) => {
+                            if (!dragInvColId || dragInvColId === colId) return
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = 'move'
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault()
+                            setInvColumnOrder((prev) => reorderInvColumns(prev, dragInvColId, colId))
+                            setDragInvColId(null)
+                          }}
+                          className={`cursor-grab whitespace-nowrap px-1.5 py-1.5 text-left font-semibold text-slate-800 active:cursor-grabbing ${
+                            dragInvColId === colId ? 'bg-indigo-50' : ''
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            <span className="text-slate-400" aria-hidden>
+                              ⋮
+                            </span>
+                            {INV_COLUMN_LABEL[colId] || colId}
+                          </span>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {invoiceLines.map((l) => (
+                      <tr key={l.id} className="border-t border-slate-100 hover:bg-slate-50/80">
+                        {invVisibleColumns.map((colId) => (
+                          <td
+                            key={colId}
+                            className={`max-w-[14rem] truncate px-1.5 py-1.5 align-middle ${
+                              INV_MONEY_COLS.has(colId) ? 'tabular-nums' : ''
+                            }`}
+                            title={invCellText(l, colId)}
+                          >
+                            {invCellDisplay(l, colId)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-slate-200 bg-slate-50">
+                      <td
+                        colSpan={Math.max(invVisibleColumns.length, 1)}
+                        className="px-1.5 py-2 text-right text-xs text-slate-700"
+                      >
+                        <span className="mr-3 font-semibold">Invoice total</span>
+                        <span className="text-sm font-bold tabular-nums text-slate-900">
+                          {moneyFixed(invoiceTotal)}
+                        </span>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+              <p className="text-[10px] text-slate-500">
+                {invoiceLines.length} line{invoiceLines.length === 1 ? '' : 's'} · drag headers to reorder · Column
+                Chooser toggles visibility
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Map resource modal — exact overlay */}
+      {modalOpen
+        ? (
+          <div className="fixed inset-0 z-[9999] flex items-end justify-center bg-slate-900/40 p-3 sm:items-center" role="presentation">
+            <button
+              type="button"
+              className="absolute inset-0 cursor-default"
+              aria-label="Close"
+              onClick={() => setModalOpen(false)}
+              onMouseDown={(e) => e.preventDefault()}
+            />
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="rb-map-title"
+              className="relative z-10 flex max-h-[calc(100dvh-1.5rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="border-b border-slate-100 px-4 py-3">
+                <h3 id="rb-map-title" className="text-base font-semibold text-slate-900">
+                  Map resource
+                </h3>
+              </div>
+              <form id="rb-map-form" onSubmit={onSaveMap} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
+                {formError ? <StatusBanner type="error">{formError}</StatusBanner> : null}
+                <div>
+                  <label htmlFor="rb-map-date" className={labelClass}>
+                    Date *
+                  </label>
+                  <input
+                    id="rb-map-date"
+                    type="date"
+                    value={form.date}
+                    onChange={(e) => setForm((p) => ({ ...p, date: e.target.value }))}
+                    className={fieldClass}
+                    required
+                  />
+                </div>
+                <SearchPick
+                  label="Patient"
+                  required
+                  value={form.patientId}
+                  displayValue={form.patientName}
+                  options={patients}
+                  loading={patientsLoading}
+                  hasMore={Boolean(patientNext)}
+                  onSearch={searchPatients}
+                  onLoadMore={loadMorePatients}
+                  onChange={(p) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      patientId: p.id,
+                      patientName: p.name,
+                      patientCode: p.code || p.id,
+                    }))
+                  }
+                  placeholder="Search name / ID"
+                  getOptionLabel={(p) => p.name}
+                  getOptionHint={(p) => String(p.code || '')}
+                />
+                <div>
+                  <p className={labelClass}>Catalog source *</p>
+                  <div
+                    role="tablist"
+                    aria-label="Resource catalog source"
+                    className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1"
+                  >
+                    {MAP_SOURCES.map((src) => {
+                      const active = form.resourceSource === src.key
+                      return (
+                        <button
+                          key={src.key}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setMapSource(src.key)}
+                          className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                            active
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {src.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="rb-map-resource" className={labelClass}>
+                    Resource *
+                  </label>
+                  {form.resourceSource === 'zoho' ? (
+                    <p className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+                      Zoho catalog is not wired yet. Switch to Wix or Custom API to map a resource.
+                    </p>
+                  ) : (
+                    <select
+                      id="rb-map-resource"
+                      value={
+                        form.resourceId
+                          ? resourceSelectValue({
+                              source: form.resourceSource,
+                              id: form.resourceId,
+                            })
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const { source, id } = parseResourceSelectValue(e.target.value)
+                        const r = resources.find(
+                          (x) => x.source === source && String(x.id) === String(id)
+                        )
+                        if (r) onResourcePick(r)
+                      }}
+                      className={fieldClass}
+                      required
+                    >
+                      <option value="">Select resource</option>
+                      {resourcesForSource.map((r) => (
+                        <option key={resourceSelectValue(r)} value={resourceSelectValue(r)}>
+                          {resourceOptionLabel(r)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {form.resourceSource !== 'zoho' && resourcesForSource.length === 0 ? (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      No {form.resourceSource === 'wix' ? 'Wix' : 'Custom API'} resources loaded.
+                    </p>
+                  ) : null}
+                </div>
+                {(variants.length > 0 || variantsLoading) && (
+                  <div>
+                    <label htmlFor="rb-map-variant" className={labelClass}>
+                      Variant
+                    </label>
+                    {variantsLoading ? (
+                      <p className="text-xs text-slate-500">
+                        <FiLoader className="mr-1 inline h-3 w-3 animate-spin" /> Loading variants…
+                      </p>
+                    ) : (
+                      <select
+                        id="rb-map-variant"
+                        value={form.variantId}
+                        onChange={(e) => {
+                          const v =
+                            variants.find((x) => String(x.id) === e.target.value) ||
+                            variants[Number(e.target.value)]
+                          setForm((prev) => ({
+                            ...prev,
+                            variantId: e.target.value,
+                            variantLabel: variantChoiceLabel(v),
+                            rate: v?.price != null ? String(v.price) : prev.rate,
+                          }))
+                        }}
+                        className={fieldClass}
+                      >
+                        <option value="">Select variant</option>
+                        {variants.map((v, i) => {
+                          const label =
+                            (v.choices || []).map((c) => `${c.optionName}: ${c.choiceName}`).join(' · ') || 'Default'
+                          return (
+                            <option key={v.id || i} value={v.id || String(i)}>
+                              {label}
+                              {v.price != null ? ` · ${money(v.price)}` : ''}
+                            </option>
+                          )
+                        })}
+                      </select>
+                    )}
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="rb-map-qty" className={labelClass}>
+                      Qty *
+                    </label>
+                    <input
+                      id="rb-map-qty"
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={form.qty}
+                      onChange={(e) => setForm((p) => ({ ...p, qty: e.target.value }))}
+                      className={fieldClass}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="rb-map-rate" className={labelClass}>
+                      Unit rate *
+                    </label>
+                    <input
+                      id="rb-map-rate"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={form.rate}
+                      onChange={(e) => setForm((p) => ({ ...p, rate: e.target.value }))}
+                      className={fieldClass}
+                      required
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="rb-map-uom" className={labelClass}>
+                    UOM
+                  </label>
+                  <select
+                    id="rb-map-uom"
+                    value={form.uom}
+                    onChange={(e) => setForm((p) => ({ ...p, uom: e.target.value }))}
+                    className={fieldClass}
+                  >
+                    {UOM_OPTIONS.map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <p className={labelClass}>GST</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label htmlFor="rb-map-gst-type" className="sr-only">
+                        GST type
+                      </label>
+                      <select
+                        id="rb-map-gst-type"
+                        value={form.gstType}
+                        onChange={(e) => {
+                          const nextType = e.target.value
+                          setForm((p) => ({
+                            ...p,
+                            gstType: nextType,
+                            // Keep 0 selected when switching type
+                            gstRateValue: '0',
+                          }))
+                        }}
+                        className={fieldClass}
+                      >
+                        <option value="cgst_sgst">CGST + SGST</option>
+                        <option value="igst">IGST</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="rb-map-gst-rate" className="sr-only">
+                        GST rate
+                      </label>
+                      <select
+                        id="rb-map-gst-rate"
+                        value={form.gstRateValue}
+                        onChange={(e) => setForm((p) => ({ ...p, gstRateValue: e.target.value }))}
+                        className={fieldClass}
+                      >
+                        {(form.gstType === 'igst' ? IGST_RATE_OPTIONS : CGST_SGST_RATE_OPTIONS).map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="rb-map-note" className={labelClass}>
+                    Note
+                  </label>
+                  <input
+                    id="rb-map-note"
+                    value={form.note}
+                    onChange={(e) => setForm((p) => ({ ...p, note: e.target.value }))}
+                    className={fieldClass}
+                  />
+                </div>
+                <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                  <p>
+                    Taxable: <span className="font-semibold">{money(totals.subtotal)}</span>
+                  </p>
+                  <p>
+                    CGST ({totals.cgstRate}%): {money(totals.cgstAmt)} · SGST ({totals.sgstRate}%):{' '}
+                    {money(totals.sgstAmt)} · IGST ({totals.igstRate}%): {money(totals.igstAmt)}
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">
+                    Line total: <span className="text-indigo-700">{money(totals.total)}</span>
+                  </p>
+                </div>
+              </form>
+              <div className="flex justify-end gap-2 border-t border-slate-100 px-4 py-3">
+                <button type="button" className={btnSecondary} disabled={savingMap} onClick={() => setModalOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="rb-map-form"
+                  disabled={savingMap}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {savingMap ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+                  Save mapping
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+        : null}
+
+      <Modal
+        open={importOpen}
+        onClose={closeImportModal}
+        title="Import from Excel"
+        description="Upload daily resource mappings from an Excel file. Import API is still in progress."
+        labelledBy="rb-import-excel-title"
+        footer={
+          <>
+            <button type="button" className={btnSecondary} onClick={closeImportModal}>
+              Close
+            </button>
+            <button
+              type="button"
+              className={`${btnPrimary} inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50`}
+              onClick={onImportExcel}
+              disabled={!importFile}
+            >
+              <FiUpload className="h-3.5 w-3.5" aria-hidden />
+              Import
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
+            Import endpoint is in progress. You can download the template and pick a file now; upload will be
+            connected when the API is ready.
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2">
+            <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+              Required columns
+            </p>
+            <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
+              <li>• Patient ID*, Date* (YYYY-MM-DD), Resource ID* (CARE catalog PK), Qty*, Unit price*</li>
+              <li>• Optional: Variant ID, UOM, Disc %, GST / CGST / SGST / IGST %, HSN/SAC, Specification, Description</li>
+              <li>• Resource / Variant IDs must be integer catalog PKs (not Wix UUIDs)</li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              try {
+                downloadResourceImportTemplate()
+                setImportError('')
+              } catch {
+                setImportError('Unable to download the template. Please try again.')
+              }
+            }}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            Download Excel template
+          </button>
+          <div>
+            <label htmlFor="rb-import-excel-file" className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+              Upload file
+            </label>
+            <input
+              ref={importFileRef}
+              id="rb-import-excel-file"
+              type="file"
+              accept={IMPORT_EXCEL_ACCEPT}
+              onChange={onImportFilePick}
+              className="block w-full cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-indigo-600 file:px-2 file:py-1 file:text-[11px] file:font-semibold file:text-white hover:file:bg-indigo-700"
+            />
+            {importFile ? (
+              <p className="mt-1 truncate text-[11px] text-slate-600" title={importFile.name}>
+                Selected: {importFile.name}
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-500">Accepts .xlsx or .xls.</p>
+            )}
+          </div>
+          {importError ? (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2" role="alert">
+              <p className="text-xs font-medium text-rose-700">{importError}</p>
+            </div>
+          ) : null}
+          {importInfo ? (
+            <div className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-2" role="status">
+              <p className="text-xs font-medium text-blue-800">{importInfo}</p>
+            </div>
+          ) : null}
+        </div>
+      </Modal>
+
+      <Modal
+        open={pdfOpen}
+        onClose={() => setPdfOpen(false)}
+        title="Invoice PDF editor"
+        size="full"
+        footer={
+          <>
+            <button type="button" className={btnSecondary} onClick={() => setPdfOpen(false)}>
+              Close
+            </button>
+            <button type="button" className={btnPrimary} onClick={printMonthEndInvoice}>
+              Print
+            </button>
+          </>
+        }
+      >
+        <div className="grid max-h-[75vh] gap-4 lg:grid-cols-2">
+          <div className="min-h-0 overflow-y-auto">
+            <InvoiceDocumentPreview
+              org={{
+                name: pdfDraft.orgName,
+                logoUrl: pdfDraft.logoUrl,
+                email: pdfDraft.email,
+                phone: pdfDraft.phone,
+                gstin: pdfDraft.gstin || invoiceData?.gstin,
+              }}
+              invoice={{
+                number: pdfDraft.invoiceNumber,
+                date: invoiceData?.issue_date || monthEndDate(invoiceMonth),
+                ref: pdfDraft.ref,
+                due: pdfDraft.due,
+                status: invoiceData?.status || '',
+                period: pdfDraft.ref,
+              }}
+              billTo={{
+                name: invoiceData?.patient_name || invoiceData?.customer_name || invoicePatient?.name,
+                code: invoicePatient?.code || invoiceData?.patient,
+                email: invoiceData?.buyer_email || '',
+                address: invoiceData?.address || '',
+                state: invoiceData?.state || '',
+                state_code: invoiceData?.state_code || '',
+                gstin: invoiceData?.gstin || '',
+              }}
+              lines={invoiceLines}
+              columns={RESOURCE_INVOICE_PRINT_COLUMNS}
+              totals={{
+                subtotal: invoiceData?.subtotal,
+                taxable_amount: invoiceData?.taxable_amount,
+                cgst_amount: invoiceData?.cgst_amount,
+                sgst_amount: invoiceData?.sgst_amount,
+                igst_amount: invoiceData?.igst_amount,
+                tax_amount: invoiceData?.tax_amount,
+                paid_amount: invoiceData?.paid_amount,
+                remaining_amount: invoiceData?.remaining_amount,
+                total_amount: invoiceTotal,
+              }}
+              notes={pdfDraft.notes}
+              terms={pdfDraft.terms}
+              showLead={false}
+              showComplianceBadges
+              statusLabel="Resource booking invoice"
+            />
+            <div className="mt-3 flex flex-wrap gap-2">
+              <a
+                className={btnGhost}
+                href={`https://wa.me/?text=${encodeURIComponent(`Invoice ${pdfDraft.invoiceNumber} total ${money(invoiceTotal)}`)}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                WhatsApp
+              </a>
+              <a className={btnGhost} href={`mailto:${SITE_EMAIL}?subject=${encodeURIComponent(pdfDraft.invoiceNumber || 'Invoice')}`}>
+                Email
+              </a>
+              <button type="button" className={btnGhost} onClick={() => window.alert('Payment recording will be available when the inventory API ships.')}>
+                Record payment
+              </button>
+            </div>
+          </div>
+          <div className="min-h-0 space-y-3 overflow-y-auto pr-1">
+            <div>
+              <p className={labelClass}>Logo</p>
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+                {pdfDraft.logoUrl ? (
+                  <img
+                    src={pdfDraft.logoUrl}
+                    alt="Invoice logo preview"
+                    className="h-14 w-14 rounded-md border border-slate-200 bg-white object-contain"
+                  />
+                ) : (
+                  <div className="flex h-14 w-14 items-center justify-center rounded-md border border-dashed border-slate-300 bg-white text-[10px] text-slate-400">
+                    No logo
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <input
+                    ref={logoFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="sr-only"
+                    id="rb-pdf-logo-upload"
+                    onChange={onPdfLogoUpload}
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    <label
+                      htmlFor="rb-pdf-logo-upload"
+                      className={`${btnSecondary} cursor-pointer`}
+                    >
+                      Upload logo
+                    </label>
+                    <button type="button" className={btnGhost} onClick={resetPdfLogo}>
+                      Reset default
+                    </button>
+                  </div>
+                  <p className="truncate text-[10px] text-slate-500">
+                    {pdfDraft.logoFileName
+                      ? `Uploaded: ${pdfDraft.logoFileName}`
+                      : 'PNG, JPG, or WebP · max 2 MB · shows in preview & print'}
+                  </p>
+                </div>
+              </div>
+              <label htmlFor="rb-pdf-logo-url" className={`${labelClass} mt-2`}>
+                Or logo URL
+              </label>
+              <input
+                id="rb-pdf-logo-url"
+                className={fieldClass}
+                value={pdfDraft.logoUrl?.startsWith('data:') ? '' : pdfDraft.logoUrl}
+                placeholder="/logoVaishnavi.png or https://…"
+                onChange={(e) =>
+                  setPdfDraft((d) => ({
+                    ...d,
+                    logoUrl: e.target.value,
+                    logoFileName: '',
+                  }))
+                }
+              />
+            </div>
+            <div>
+              <label className={labelClass}>Organization</label>
+              <input
+                className={fieldClass}
+                value={pdfDraft.orgName}
+                onChange={(e) => setPdfDraft((d) => ({ ...d, orgName: e.target.value }))}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={labelClass}>Email</label>
+                <input
+                  className={fieldClass}
+                  value={pdfDraft.email}
+                  onChange={(e) => setPdfDraft((d) => ({ ...d, email: e.target.value }))}
+                />
+              </div>
+              <div>
+                <label className={labelClass}>Phone</label>
+                <input
+                  className={fieldClass}
+                  value={pdfDraft.phone}
+                  onChange={(e) => setPdfDraft((d) => ({ ...d, phone: e.target.value }))}
+                />
+              </div>
+            </div>
+            <div>
+              <label className={labelClass}>GSTIN</label>
+              <input
+                className={fieldClass}
+                value={pdfDraft.gstin}
+                onChange={(e) => setPdfDraft((d) => ({ ...d, gstin: e.target.value }))}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={labelClass}>Invoice #</label>
+                <input
+                  className={fieldClass}
+                  value={pdfDraft.invoiceNumber}
+                  onChange={(e) => setPdfDraft((d) => ({ ...d, invoiceNumber: e.target.value }))}
+                />
+              </div>
+              <div>
+                <label className={labelClass}>Ref</label>
+                <input
+                  className={fieldClass}
+                  value={pdfDraft.ref}
+                  onChange={(e) => setPdfDraft((d) => ({ ...d, ref: e.target.value }))}
+                />
+              </div>
+            </div>
+            <div>
+              <label className={labelClass}>Due</label>
+              <input
+                type="date"
+                className={fieldClass}
+                value={pdfDraft.due}
+                onChange={(e) => setPdfDraft((d) => ({ ...d, due: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className={labelClass}>Notes</label>
+              <textarea
+                rows={2}
+                className={fieldClass}
+                value={pdfDraft.notes}
+                onChange={(e) => setPdfDraft((d) => ({ ...d, notes: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className={labelClass}>Terms</label>
+              <textarea
+                rows={2}
+                className={fieldClass}
+                value={pdfDraft.terms}
+                onChange={(e) => setPdfDraft((d) => ({ ...d, terms: e.target.value }))}
+              />
+            </div>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  )
+}

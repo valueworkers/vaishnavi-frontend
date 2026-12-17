@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
 import {
   FiLock,
   FiBell,
@@ -24,8 +23,15 @@ import {
   FaGlobe,
 } from 'react-icons/fa6'
 import { invalidateFaqContactsCache } from '../api/faqContactsApi'
+import {
+  createContact,
+  deleteContact,
+  listContacts,
+  updateContact,
+} from '../api/contentContactsApi'
+import SettingsFaqsPanel from '../components/SettingsFaqsPanel'
+import { isCustomer } from '../utils/authRoles'
 
-const FAQ_CONTACTS_PATH = '/faq/contacts/'
 const DRAFT_KEYS_TO_CLEAR = [
   'settings_contact_social_draft_v4',
   'settings_contact_social_draft_v3',
@@ -37,7 +43,7 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const URL_REGEX = /^https?:\/\//i
 const CONTACT_PLATFORM = 'other'
 
-/** Matches backend Platform TextChoices on /faq/contacts/ */
+/** Matches backend Platform TextChoices on /api/content/contacts/ */
 const SOCIAL_PLATFORMS = [
   { value: 'facebook', label: 'Facebook' },
   { value: 'twitter', label: 'Twitter/X' },
@@ -111,20 +117,13 @@ const notifyFaqContactsUpdated = () => {
   window.dispatchEvent(new Event('faq-contacts-updated'))
 }
 
-const getAuthHeaders = () => {
-  const accessToken = localStorage.getItem('access_token')
-  if (!accessToken) return null
-  return { Authorization: `Bearer ${accessToken}` }
-}
-
-const getContactsApiUrl = () => {
-  const base = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
-  return `${base}${FAQ_CONTACTS_PATH}`
-}
-
-const getContactDetailApiUrl = (id) => {
-  const base = getContactsApiUrl().replace(/\/?$/, '/')
-  return `${base}${encodeURIComponent(String(id))}/`
+const readAuthUser = () => {
+  try {
+    const raw = localStorage.getItem('authUser')
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
 }
 
 const friendlyContactError = (error) => {
@@ -242,6 +241,8 @@ const renderSocialIcon = (platform, className = 'h-4 w-4') => {
 }
 
 const Settings = () => {
+  const authUser = useMemo(() => readAuthUser(), [])
+  const canManageContent = !isCustomer(authUser)
   const [tab, setTab] = useState('notifications')
 
   const [notifications, setNotifications] = useState({
@@ -272,8 +273,8 @@ const Settings = () => {
   }, [])
 
   const reloadContacts = useCallback(async () => {
-    const headers = getAuthHeaders()
-    if (!headers) {
+    if (!canManageContent) return
+    if (!localStorage.getItem('access_token')) {
       setContactLoadError('Please sign in again to load contact settings.')
       setContactForm(emptyContactForm())
       return
@@ -282,7 +283,7 @@ const Settings = () => {
     setIsLoadingContact(true)
     setContactLoadError('')
     try {
-      const { data } = await axios.get(getContactsApiUrl(), { headers })
+      const data = await listContacts({ ordering: '-created_at' })
       applyContactsFromApi(data)
     } catch (error) {
       setContactForm(emptyContactForm())
@@ -290,12 +291,18 @@ const Settings = () => {
     } finally {
       setIsLoadingContact(false)
     }
-  }, [applyContactsFromApi])
+  }, [applyContactsFromApi, canManageContent])
 
   useEffect(() => {
     clearContactDrafts()
-    reloadContacts()
-  }, [reloadContacts])
+    if (canManageContent) reloadContacts()
+  }, [canManageContent, reloadContacts])
+
+  useEffect(() => {
+    if (!canManageContent && (tab === 'contact' || tab === 'faqs')) {
+      setTab('notifications')
+    }
+  }, [canManageContent, tab])
 
   const toggleNotification = (key) => setNotifications((prev) => ({ ...prev, [key]: !prev[key] }))
   const toggleSecurity = (key) => setSecurity((prev) => ({ ...prev, [key]: !prev[key] }))
@@ -403,8 +410,7 @@ const Settings = () => {
       return
     }
 
-    const headers = getAuthHeaders()
-    if (!headers) {
+    if (!localStorage.getItem('access_token')) {
       setSocialSaveStatus('error')
       setSocialSaveMessage('Please sign in again to delete social links.')
       return
@@ -415,7 +421,7 @@ const Settings = () => {
     setSocialSaveMessage('')
 
     try {
-      await axios.delete(getContactDetailApiUrl(link.apiId), { headers })
+      await deleteContact(link.apiId)
       removeSocialLinkLocal(id)
       setSocialSaveStatus('saved')
       setSocialSaveMessage('Social link deleted successfully.')
@@ -493,8 +499,7 @@ const Settings = () => {
   const handleSaveContact = async () => {
     if (!validateSupportContact()) return
 
-    const headers = getAuthHeaders()
-    if (!headers) {
+    if (!localStorage.getItem('access_token')) {
       setContactSaveStatus('error')
       setContactSaveMessage('Please sign in again to save contact settings.')
       return
@@ -510,22 +515,13 @@ const Settings = () => {
       platform: CONTACT_PLATFORM,
     }
 
-    const authJsonHeaders = {
-      ...headers,
-      'Content-Type': 'application/json',
-    }
-
     try {
       if (contactForm.apiId != null) {
-        await axios.patch(getContactDetailApiUrl(contactForm.apiId), apiPayload, {
-          headers: authJsonHeaders,
-        })
+        await updateContact(contactForm.apiId, apiPayload)
         setContactSaveStatus('saved')
         setContactSaveMessage('Contact updated successfully.')
       } else {
-        await axios.post(getContactsApiUrl(), apiPayload, {
-          headers: authJsonHeaders,
-        })
+        await createContact(apiPayload)
         setContactSaveStatus('saved')
         setContactSaveMessage('Contact saved successfully.')
       }
@@ -540,8 +536,7 @@ const Settings = () => {
   const handleSaveSocialLinks = async () => {
     if (!validateSocialLinks()) return
 
-    const headers = getAuthHeaders()
-    if (!headers) {
+    if (!localStorage.getItem('access_token')) {
       setSocialSaveStatus('error')
       setSocialSaveMessage('Please sign in again to save social links.')
       return
@@ -549,6 +544,9 @@ const Settings = () => {
 
     setSocialSaveStatus('saving')
     setSocialSaveMessage('')
+
+    const supportMobile = formatMobileNumber(contactForm.phone)
+    const supportEmail = String(contactForm.email || '').trim()
 
     // Only POST newly added links (no apiId). Existing API rows must not be re-posted.
     const linksToSave = contactForm.socialLinks
@@ -570,20 +568,13 @@ const Settings = () => {
     try {
       await Promise.all(
         linksToSave.map((link) =>
-          axios.post(
-            getContactsApiUrl(),
-            {
-              display_name: link.label,
-              platform: link.platform,
-              url: link.url,
-            },
-            {
-              headers: {
-                ...headers,
-                'Content-Type': 'application/json',
-              },
-            }
-          )
+          createContact({
+            display_name: link.label,
+            mobile_number: supportMobile,
+            email: supportEmail,
+            platform: link.platform,
+            url: link.url,
+          })
         )
       )
 
@@ -690,13 +681,19 @@ const Settings = () => {
       <div className="max-w-5xl mx-auto px-4 py-6 sm:px-6">
         <div className="mb-6">
           <h1 className="text-2xl font-bold text-slate-900">Settings</h1>
-          <p className="text-slate-500 mt-1">Manage notifications, account security, and public contact links</p>
+          <p className="text-slate-500 mt-1">
+            {canManageContent
+              ? 'Manage notifications, security, contact links, and FAQs'
+              : 'Manage notifications and account security'}
+          </p>
         </div>
 
         <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden">
-          <div className="flex flex-wrap gap-2 p-4 border-b border-slate-100">
+          <div className="flex flex-wrap gap-2 p-4 border-b border-slate-100" role="tablist" aria-label="Settings sections">
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'notifications'}
               onClick={() => setTab('notifications')}
               className={`px-4 py-2 rounded-full text-sm font-medium transition-colors duration-150 ${
                 tab === 'notifications' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -706,6 +703,8 @@ const Settings = () => {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'security'}
               onClick={() => setTab('security')}
               className={`px-4 py-2 rounded-full text-sm font-medium transition-colors duration-150 ${
                 tab === 'security' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -713,15 +712,32 @@ const Settings = () => {
             >
               Security
             </button>
-            <button
-              type="button"
-              onClick={() => setTab('contact')}
-              className={`px-4 py-2 rounded-full text-sm font-medium transition-colors duration-150 ${
-                tab === 'contact' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              Contact &amp; Social
-            </button>
+            {canManageContent ? (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'contact'}
+                  onClick={() => setTab('contact')}
+                  className={`px-4 py-2 rounded-full text-sm font-medium transition-colors duration-150 ${
+                    tab === 'contact' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Contact &amp; Social
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'faqs'}
+                  onClick={() => setTab('faqs')}
+                  className={`px-4 py-2 rounded-full text-sm font-medium transition-colors duration-150 ${
+                    tab === 'faqs' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  FAQ&apos;s
+                </button>
+              </>
+            ) : null}
           </div>
 
           {tab === 'notifications' && (
@@ -776,7 +792,13 @@ const Settings = () => {
             </div>
           )}
 
-          {tab === 'contact' && (
+          {tab === 'faqs' && canManageContent ? (
+            <div className="p-6 space-y-4">
+              <SettingsFaqsPanel />
+            </div>
+          ) : null}
+
+          {tab === 'contact' && canManageContent ? (
             <div className="p-6 space-y-6">
               {isLoadingContact ? (
                 <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
@@ -806,7 +828,7 @@ const Settings = () => {
                   error: contactErrors.displayName,
                   icon: <FiUser className="h-[18px] w-[18px]" aria-hidden="true" />,
                   placeholder: 'Display name',
-                  helper: 'From /faq/contacts/ when platform is other',
+                  helper: 'From /api/content/contacts/ when platform is other',
                 })}
 
                 <div>
@@ -1114,7 +1136,7 @@ const Settings = () => {
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

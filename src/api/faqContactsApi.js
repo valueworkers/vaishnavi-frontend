@@ -8,7 +8,7 @@ import {
   formatSitePhoneDisplay,
 } from '../constants/siteContact'
 
-const FAQ_CONTACTS_PATH = '/faq/contacts/'
+const FAQ_CONTACTS_PATH = '/api/content/contacts/'
 
 const normalizeTelHref = (phone) => {
   const digits = String(phone || '').replace(/\D/g, '')
@@ -88,7 +88,7 @@ export const mapFaqContactsResponse = (payload) => {
 let contactsCache = null
 let contactsInflight = null
 
-/** Shared GET /faq/contacts/ for public surfaces (navbar, home). */
+/** Shared GET /api/content/contacts/ for public surfaces (navbar, home). */
 export const fetchFaqContacts = async ({ force = false } = {}) => {
   if (!force && contactsCache) return contactsCache
   if (!force && contactsInflight) return contactsInflight

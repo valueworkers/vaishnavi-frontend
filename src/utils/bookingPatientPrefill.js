@@ -36,7 +36,7 @@ export const getInHouseLocationType = (bookingType) => {
   return null
 }
 
-/** Normalize GET /booking/patients/ (or dropdown) row into SeniorCare/InHouse registration shape. */
+/** Normalize GET /api/billing/patients/ (or dropdown) row into SeniorCare/InHouse registration shape. */
 export const mapApiPatientToRegistration = (patient) => {
   if (!patient || typeof patient !== 'object') return null
   const id = patient.id ?? patient.pk

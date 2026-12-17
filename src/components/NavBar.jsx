@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, useNavigate } from 'react-router-dom'
-import axios from 'axios'
 import { FiMail, FiPhone } from 'react-icons/fi'
 import { FaWhatsapp } from 'react-icons/fa'
 import { useFaqContacts } from '../hooks/useFaqContacts'
-import { hasOwnerPrivileges, isMasterAdmin } from '../utils/authRoles'
+import { tenantLogout } from '../api/tenantAuth'
+import { canAccessRolesAssignments, hasOwnerPrivileges, isCustomer as checkIsCustomer, isMasterAdmin } from '../utils/authRoles'
 import BrandName from './BrandName'
 
 const links = [
@@ -122,37 +122,11 @@ const NavBar = () => {
   }
 
   const handleLogout = async () => {
-    const refresh = localStorage.getItem('refresh_token')
-    const access = localStorage.getItem('access_token')
-
-    if (refresh && access) {
-      try {
-        await axios.post(
-          `${import.meta.env.VITE_BASEURL_CARE}/accounts/logout/`,
-          { refresh_token: refresh },
-          {
-            headers: {
-              Authorization: `Bearer ${access}`,
-              'Content-Type': 'application/json',
-            },
-          }
-        )
-      } catch (error) {
-        const errorData = error?.response?.data
-        
-        // Handle blacklisted token or any other error
-        if (errorData?.code === 'token_not_valid' || errorData?.detail === 'Token is blacklisted') {
-          
-        } else {
-          console.error('Logout failed:', errorData || error.message)
-        }
-        
-        // Always proceed with clearing local auth, regardless of API error
-      }
+    try {
+      await tenantLogout()
+    } catch {
+      clearAuth()
     }
-
-    // Always clear auth and navigate, even if API call fails
-    clearAuth()
     navigate('/')
   }
 
@@ -163,17 +137,12 @@ const NavBar = () => {
     return !!(accessToken || authUser)
   }
 
-  // Check if user is a Customer
-  const isCustomer = () => {
-    if (!authUser) return false
-    const userType = authUser.user_type || ''
-    return userType.toLowerCase() === 'customer'
-  }
-
-  // Check if user has owner / master-admin privileges
+  const isCustomerUser = checkIsCustomer(authUser)
   const isVsreOwner = () => hasOwnerPrivileges(authUser)
+  const showRolesAssignments = canAccessRolesAssignments(authUser)
   const showCreatePersona = isMasterAdmin(authUser)
   const showPersonaPermissions = showCreatePersona
+  const dashboardTo = isCustomerUser ? '/dashboard?section=bookings' : '/dashboard'
 
   // Handle Care link click with authentication check
   const handleCareClick = (e, to) => {
@@ -274,7 +243,7 @@ const NavBar = () => {
                       Login
                     </Link>
                     <Link
-                      to="/login"
+                      to="/signup"
                       state={{ authMode: "signup" }}
                       className="block px-4 py-2 text-sm text-slate-700 hover:bg-slate-50"
                       onClick={() => setShowAuthDropdown(false)}
@@ -350,12 +319,21 @@ const NavBar = () => {
                     </div>
                     <div className="py-2 text-sm text-slate-600">
                       <Link
-                        to="/dashboard"
+                        to={dashboardTo}
                         className="block px-4 py-2 hover:bg-slate-50"
                         onClick={() => setShowUserDropdown(false)}
                       >
                         Dashboard
                       </Link>
+                      {showRolesAssignments ? (
+                        <Link
+                          to="/access"
+                          className="block px-4 py-2 hover:bg-slate-50"
+                          onClick={() => setShowUserDropdown(false)}
+                        >
+                          Roles &amp; Assignments
+                        </Link>
+                      ) : null}
                       {showCreatePersona ? (
                         <Link
                           to="/create-persona"
@@ -486,12 +464,21 @@ const NavBar = () => {
                 </div>
                 <div className="flex flex-col text-sm text-slate-600">
                   <Link
-                    to="/dashboard"
+                    to={dashboardTo}
                     className="py-2 hover:text-teal-600"
                     onClick={() => setOpen(false)}
                   >
                     Dashboard
                   </Link>
+                  {showRolesAssignments ? (
+                    <Link
+                      to="/access"
+                      className="py-2 hover:text-teal-600"
+                      onClick={() => setOpen(false)}
+                    >
+                      Roles &amp; Assignments
+                    </Link>
+                  ) : null}
                   {showCreatePersona ? (
                     <Link
                       to="/create-persona"

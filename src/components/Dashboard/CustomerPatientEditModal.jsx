@@ -211,7 +211,7 @@ const CustomerPatientEditModal = ({ patient, onClose, onSaved }) => {
       if (!token) throw new Error('Authorization token missing. Please log in again.')
       const baseUrl = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
       const response = await axios.patch(
-        `${baseUrl}/booking/patients/${encodeURIComponent(patientId)}/`,
+        `${baseUrl}/api/billing/patients/${encodeURIComponent(patientId)}/`,
         buildPatchPayload(form),
         {
           headers: {

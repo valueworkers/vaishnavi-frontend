@@ -119,7 +119,7 @@ const AddEmployeeForm = ({
     setIsLoadingServices(true);
     setServicesError('');
     try {
-      const response = await axios.get(`${careBaseUrl()}/management/services/service_dropdown/`, {
+      const response = await axios.get(`${careBaseUrl()}/api/catalog/services/dropdown/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       setServiceOptions(extractServiceList(response.data));
@@ -158,7 +158,7 @@ const AddEmployeeForm = ({
     });
 
     try {
-      const response = await axios.get(`${careBaseUrl()}/booking/packages/by_belongs_to/`, {
+      const response = await axios.get(`${careBaseUrl()}/api/billing/packages/by_belongs_to/`, {
         params: { entity: 'service', id },
         headers: { Authorization: `Bearer ${accessToken}` },
       });

@@ -31,7 +31,7 @@ const MODULE_KEYS = [
   },
   {
     id: 'emr',
-    label: 'EMR',
+    label: 'Document Manager',
     description: 'Electronic medical records.',
     group: 'Core',
   },

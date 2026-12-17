@@ -1,6 +1,7 @@
 {
   "rewrites": [
+    { "source": "/api/products", "destination": "/api/products" },
+    { "source": "/api/products/:path*", "destination": "/api/products?__path=:path*" },
     { "source": "/(.*)", "destination": "/" }
-  ] 
+  ]
 }
-

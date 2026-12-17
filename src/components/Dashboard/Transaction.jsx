@@ -30,7 +30,7 @@ import {
 import EmployeeNameSortButton from './EmployeeNameSortButton';
 import SalaryTxnPaymentMethodFilterButton from './SalaryTxnPaymentMethodFilterButton';
 
-const SALARY_TRANSACTIONS_PATH = '/payroll/salary-transactions/';
+const SALARY_TRANSACTIONS_PATH = '/api/payroll/salary-transactions/';
 const SALARY_TXN_ORDERING_VALUES = new Set([
   ...SALARY_TXN_NAME_ORDERING_OPTIONS.map((opt) => opt.value),
   ...SALARY_TXN_AMOUNT_ORDERING_OPTIONS.map((opt) => opt.value),
@@ -513,6 +513,21 @@ const Transaction = ({ isVsreOwner }) => {
             >
               Search
             </button>
+            {(searchTerm.trim() ||
+              startDate ||
+              endDate ||
+              listOrdering ||
+              paymentMethod ||
+              statusFilter) && (
+              <button
+                type="button"
+                onClick={handleClearFilters}
+                disabled={isLoading}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Clear
+              </button>
+            )}
             <label htmlFor="payouts-page-size" className="shrink-0 text-xs font-semibold text-slate-600">
               Rows
             </label>

@@ -83,7 +83,7 @@ export default function ResetPassowrd() {
       setError('')
       setSuccessNotice('')
       const response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/accounts/request-otp/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/auth/request-otp/`,
         buildRequestOtpPayload(channel)
       )
       setLastOtpChannel(channel)
@@ -117,7 +117,7 @@ export default function ResetPassowrd() {
         setIsVerifyingOtp(true)
         setError('')
         setSuccessNotice('')
-        const response = await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/accounts/verify-otp/`, {
+        const response = await axios.post(`${import.meta.env.VITE_BASEURL_CARE}/api/auth/verify-otp/`, {
           email: contact.trim(),
           otp: otpValue,
         })

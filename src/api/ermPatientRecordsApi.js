@@ -4,7 +4,7 @@ import { ERM_PATIENT_RECORDS_LOCAL_KEY } from '../constants/ermStorage';
 /**
  * ERM patient-record API (Django / care backend).
  *
- * Expected routes (Bearer auth, same as /booking/patients/):
+ * Expected routes (Bearer auth, same as /api/billing/patients/):
  *   GET    {VITE_BASEURL_CARE}/erm/patients/{patientPk}/records/
  *   POST   {VITE_BASEURL_CARE}/erm/patients/{patientPk}/records/
  *   PATCH  {VITE_BASEURL_CARE}/erm/patients/{patientPk}/records/{recordId}/
@@ -35,20 +35,62 @@ export const resolveCareApiPageUrl = (href) => {
   return `${base}${raw.startsWith('/') ? raw : `/${raw}`}`;
 };
 
-const buildPatientDocumentsPageUrl = (patientId, page, pageSize, titleSearch) => {
+export const PATIENT_DOCUMENTS_PAGE_SIZE = 10;
+
+/** Build query params for GET /api/billing/patient-documents/ (§18.1). */
+export function buildDocListFilters({
+  patient,
+  title,
+  titleIcontains,
+  from,
+  to,
+  page = 1,
+  pageSize = PATIENT_DOCUMENTS_PAGE_SIZE,
+  ordering = '-created_at',
+  search,
+  uploadedBy,
+} = {}) {
+  const params = {
+    page: Math.max(1, Number(page) || 1),
+    ordering: ordering || '-created_at',
+  };
+  const id = String(patient ?? '').trim();
+  if (id) params.patient = id;
+  const icontains = String(titleIcontains ?? title ?? '').trim();
+  if (icontains) params.title__icontains = icontains;
+  const fromDay = String(from || '').trim();
+  if (fromDay) params.created_at__gte = `${fromDay}T00:00:00Z`;
+  const toDay = String(to || '').trim();
+  if (toDay) params.created_at__lte = `${toDay}T23:59:59Z`;
+  const q = String(search || '').trim();
+  if (q) params.search = q;
+  if (uploadedBy) params.uploaded_by = uploadedBy;
+  if (pageSize === 'all' || pageSize === 'All') {
+    params.page_size = 10000;
+  } else {
+    params.page_size = Math.max(1, Number(pageSize) || PATIENT_DOCUMENTS_PAGE_SIZE);
+  }
+  return params;
+}
+
+const buildPatientDocumentsPageUrl = (patientId, page, pageSize, titleSearch, extra = {}) => {
   const base = getBase();
-  const built = new URL(`${base}/booking/patients-documents/`);
-  const id = String(patientId ?? '').trim();
-  if (id) built.searchParams.set('patient', id);
-  built.searchParams.set('page', String(page));
-  built.searchParams.set('page_size', String(pageSize));
-  const title = String(titleSearch ?? '').trim();
-  if (title) built.searchParams.set('title__icontains', title);
+  const built = new URL(`${base}/api/billing/patient-documents/`);
+  const params = buildDocListFilters({
+    patient: patientId,
+    titleIcontains: titleSearch,
+    page,
+    pageSize,
+    ...extra,
+  });
+  Object.entries(params).forEach(([k, v]) => {
+    if (v != null && v !== '') built.searchParams.set(k, String(v));
+  });
   return built.toString();
 };
 
 /** Keep optional patient + title filter on API pagination links. */
-const normalizePatientDocumentsPageUrl = (pageUrl, patientId, titleSearch) => {
+const normalizePatientDocumentsPageUrl = (pageUrl, patientId, titleSearch, extra = {}) => {
   const resolved = resolveCareApiPageUrl(pageUrl);
   if (!resolved) return null;
   try {
@@ -59,6 +101,10 @@ const normalizePatientDocumentsPageUrl = (pageUrl, patientId, titleSearch) => {
     const title = String(titleSearch ?? '').trim();
     if (title) u.searchParams.set('title__icontains', title);
     else u.searchParams.delete('title__icontains');
+    const from = String(extra.from || '').trim();
+    if (from) u.searchParams.set('created_at__gte', `${from}T00:00:00Z`);
+    const to = String(extra.to || '').trim();
+    if (to) u.searchParams.set('created_at__lte', `${to}T23:59:59Z`);
     return u.toString();
   } catch {
     return resolved;
@@ -132,11 +178,20 @@ const normalizeList = (data) => {
 
 export const PATIENT_SEARCH_PAGE_SIZE = 25;
 
+const PATIENT_SORT_ORDERING = {
+  name_asc: 'first_name',
+  name_desc: '-first_name',
+  id_asc: 'patient_id',
+  id_desc: '-patient_id',
+};
+
 export async function searchPatients({
   search = '',
   pageSize = PATIENT_SEARCH_PAGE_SIZE,
   page = 1,
   url: pageUrl,
+  sort = 'name_asc',
+  ordering,
 } = {}) {
   const base = getBase();
   const empty = {
@@ -150,15 +205,15 @@ export async function searchPatients({
   if (!base) return empty;
 
   const q = String(search || '').trim();
+  const order =
+    ordering || PATIENT_SORT_ORDERING[sort] || PATIENT_SORT_ORDERING.name_asc;
   let requestUrl = String(pageUrl || '').trim();
   if (!requestUrl) {
-    const built = new URL(`${base}/booking/patients/`);
-    if (q) {
-      built.searchParams.set('search', q);
-    } else {
-      built.searchParams.set('page_size', String(pageSize));
-      built.searchParams.set('page', String(page));
-    }
+    const built = new URL(`${base}/api/billing/patients/`);
+    built.searchParams.set('page_size', String(pageSize));
+    built.searchParams.set('page', String(page));
+    built.searchParams.set('ordering', order);
+    if (q) built.searchParams.set('search', q);
     requestUrl = built.toString();
   }
 
@@ -175,12 +230,15 @@ export async function searchPatients({
 
   let next = resolveCareApiPageUrl(data.next);
   if (!next && !q && current_page < total_pages) {
-    const built = new URL(`${base}/booking/patients/`);
+    const built = new URL(`${base}/api/billing/patients/`);
     built.searchParams.set('page_size', String(pageSizeNum));
     built.searchParams.set('page', String(current_page + 1));
+    built.searchParams.set('ordering', order);
     next = built.toString();
   }
   if (current_page >= total_pages) next = null;
+  // Search mode: page 1 only — no infinite scroll
+  if (q) next = null;
 
   return {
     results,
@@ -264,14 +322,19 @@ const pagesFromApiRow = (row) => {
   return [{ id: `api-page-${row?.id}`, dataUrl: fileUrl, fileName, mimeType: mimeFromFileName(fileName) }];
 };
 
-/** GET /booking/patients/{id}/documents/ — paginated patient file list. */
+/** GET /api/billing/patients/{id}/documents/ — paginated patient file list. */
 export function mapPatientDocumentFromApi(row) {
   const pages = pagesFromApiRow(row);
   const fileUrl = pages[0]?.dataUrl || String(row?.file || '').trim();
+  const patientName =
+    String(row?.patient_name || row?.patient_full_name || '').trim() ||
+    [row?.patient_first_name, row?.patient_last_name].filter(Boolean).join(' ').trim() ||
+    '';
   return {
     source: 'api',
     id: row?.id,
     patient: row?.patient,
+    patientName,
     title: String(row?.title || '').trim() || 'Document',
     fileUrl,
     uploadedBy: row?.uploaded_by,
@@ -282,8 +345,6 @@ export function mapPatientDocumentFromApi(row) {
     pages,
   };
 }
-
-export const PATIENT_DOCUMENTS_PAGE_SIZE = 10;
 
 /** Max combined upload size per document request (files + form fields). */
 export const PATIENT_DOCUMENT_MAX_UPLOAD_MB = 5;
@@ -315,37 +376,80 @@ export function formatPatientDocumentUploadError(error) {
 
 export async function fetchPatientDocuments(
   patientPk,
-  { page = 1, pageSize = PATIENT_DOCUMENTS_PAGE_SIZE, url: pageUrl, titleSearch } = {}
+  {
+    page = 1,
+    pageSize = PATIENT_DOCUMENTS_PAGE_SIZE,
+    url: pageUrl,
+    titleSearch,
+    from,
+    to,
+    ordering = '-created_at',
+    filters,
+  } = {}
 ) {
   const base = getBase();
   if (!base) throw new Error('Set VITE_BASEURL_CARE to load patient documents.');
-  const id = String(patientPk ?? '').trim();
-  const title = String(titleSearch ?? '').trim();
-  if (!id && !title && !String(pageUrl || '').trim()) {
-    throw new Error('Patient or title search is required.');
+  const merged = {
+    patient: patientPk,
+    titleIcontains: titleSearch,
+    from,
+    to,
+    page,
+    pageSize,
+    ordering,
+    ...(filters && typeof filters === 'object' ? filters : {}),
+  };
+  const id = String(merged.patient ?? '').trim();
+  const title = String(merged.titleIcontains ?? merged.title ?? '').trim();
+  const hasDates = Boolean(String(merged.from || '').trim() || String(merged.to || '').trim());
+  if (!id && !title && !hasDates && !String(pageUrl || '').trim()) {
+    throw new Error('Patient or search filters are required.');
   }
 
   let requestUrl = String(pageUrl || '').trim();
   if (!requestUrl) {
-    requestUrl = buildPatientDocumentsPageUrl(
-      id,
-      page,
-      pageSize || PATIENT_DOCUMENTS_PAGE_SIZE,
-      title
-    );
+    requestUrl = buildPatientDocumentsPageUrl(id, page, merged.pageSize, title, {
+      from: merged.from,
+      to: merged.to,
+      ordering: merged.ordering,
+    });
   } else {
     requestUrl = normalizePatientDocumentsPageUrl(pageUrl, id, title) || requestUrl;
   }
 
   const res = await axios.get(requestUrl, { headers: authHeaders() });
   const data = res.data || {};
-  const results = normalizeList(data).map(mapPatientDocumentFromApi);
-  const pagination = resolvePatientDocumentsPagination(data, {
+  let results = normalizeList(data).map(mapPatientDocumentFromApi);
+  let pagination = resolvePatientDocumentsPagination(data, {
     page,
-    pageSize,
+    pageSize: merged.pageSize === 'all' || merged.pageSize === 'All' ? results.length || 1 : merged.pageSize,
     patientId: id,
     titleSearch: title,
   });
+
+  // Size=All: if we guessed 10000 before knowing count, refetch once with exact count
+  if (
+    (merged.pageSize === 'all' || merged.pageSize === 'All') &&
+    pagination.count > 0 &&
+    results.length < pagination.count &&
+    pagination.count < 10000
+  ) {
+    const exactUrl = buildPatientDocumentsPageUrl(id, 1, pagination.count, title, {
+      from: merged.from,
+      to: merged.to,
+      ordering: merged.ordering,
+    });
+    const res2 = await axios.get(exactUrl, { headers: authHeaders() });
+    const data2 = res2.data || {};
+    results = normalizeList(data2).map(mapPatientDocumentFromApi);
+    pagination = resolvePatientDocumentsPagination(data2, {
+      page: 1,
+      pageSize: pagination.count,
+      patientId: id,
+      titleSearch: title,
+    });
+  }
+
   return { results, ...pagination };
 }
 
@@ -355,7 +459,7 @@ export async function fetchPatientDocuments(
  * Backend has changed: `patient` is now passed in multipart form-data (not in the URL path).
  *
  * New:
- *   POST {VITE_BASEURL_CARE}/booking/patients-documents/
+ *   POST {VITE_BASEURL_CARE}/api/billing/patient-documents/
  *   multipart: patient, title, remarks, files (repeat key per file)
  */
 export async function createPatientDocument(patientPk, { title, remarks = '', files, file }) {
@@ -391,7 +495,7 @@ export async function createPatientDocument(patientPk, { title, remarks = '', fi
     throw err;
   }
 
-  const urlNew = `${base}/booking/patients-documents/`;
+  const urlNew = `${base}/api/billing/patient-documents/`;
   const token = getToken();
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   let res;
@@ -407,7 +511,7 @@ export async function createPatientDocument(patientPk, { title, remarks = '', fi
   return mapPatientDocumentFromApi(row);
 }
 
-/** PATCH /booking/patients/{patient_id}/documents/{document_id}/ — multipart: title, remarks, files (optional) */
+/** PATCH /api/billing/patients/{patient_id}/documents/{document_id}/ — multipart: title, remarks, files (optional) */
 export async function updatePatientDocument(
   patientPk,
   documentId,
@@ -446,7 +550,7 @@ export async function updatePatientDocument(
     for (const f of fileList) formData.append('files', f);
   }
 
-  const url = `${base}/booking/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(docId)}/`;
+  const url = `${base}/api/billing/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(docId)}/`;
   const token = getToken();
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   let res;
@@ -464,11 +568,8 @@ export async function updatePatientDocument(
 
 /**
  * DELETE patient document.
- *
- * Backend changed:
- * - old: DELETE /booking/patients/{patient_id}/documents/{document_id}/
- * - new: DELETE /booking/patients-documents/{document_id}/
- *   and patient id is provided via query param `patient` (not in the path).
+ * Prefer DELETE /api/billing/patient-documents/{id}/?patient=
+ * Fallback: DELETE /api/billing/patients/{patient}/documents/{id}/
  */
 export async function deletePatientDocumentFromApi(patientPk, documentId) {
   const base = getBase();
@@ -477,14 +578,13 @@ export async function deletePatientDocumentFromApi(patientPk, documentId) {
   const docId = String(documentId ?? '').trim();
   if (!patientId || !docId) throw new Error('Patient and document are required.');
 
-  const urlNewBase = `${base}/booking/patients-documents/${encodeURIComponent(docId)}/`;
+  const urlNewBase = `${base}/api/billing/patient-documents/${encodeURIComponent(docId)}/`;
   const urlNew = `${urlNewBase}?patient=${encodeURIComponent(patientId)}`;
-  const urlOld = `${base}/booking/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(docId)}/`;
+  const urlOld = `${base}/api/billing/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(docId)}/`;
 
   try {
     await axios.delete(urlNew, { headers: authHeaders() });
   } catch (error) {
-    // fallback for older backend that still expects patient id in the URL
     await axios.delete(urlOld, { headers: authHeaders() });
   }
 }

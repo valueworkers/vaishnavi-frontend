@@ -484,7 +484,7 @@ const MonthlyPayments = () => {
         ? resolveRequestUrl(href, baseUrl)
         : (() => {
             if (!baseUrl) return null;
-            const url = new URL(`${baseUrl}/booking/payments/`);
+            const url = new URL(`${baseUrl}/api/billing/payments/`);
             url.searchParams.set('paid_date__year', String(paidYear));
             if (!showAllMonths) {
               url.searchParams.set('paid_date__month', String(paidMonth));
@@ -534,7 +534,7 @@ const MonthlyPayments = () => {
         ? resolveRequestUrl(href, baseUrl)
         : (() => {
             if (!baseUrl) return null;
-            const url = new URL(`${baseUrl}/booking/payments/`);
+            const url = new URL(`${baseUrl}/api/billing/payments/`);
             url.searchParams.set('paid_date__year', String(paidYear));
             if (!showAllMonths) {
               url.searchParams.set('paid_date__month', String(paidMonth));

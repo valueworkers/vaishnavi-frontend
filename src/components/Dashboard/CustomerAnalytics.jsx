@@ -340,7 +340,7 @@ const CustomerAnalytics = () => {
     (href = null) => {
       if (href) return resolveRequestUrl(href, baseUrl)
       if (!baseUrl) return null
-      return `${baseUrl}/booking/patients/?page_size=${PATIENTS_PAGE_SIZE}`
+      return `${baseUrl}/api/billing/patients/?page_size=${PATIENTS_PAGE_SIZE}`
     },
     [baseUrl]
   )

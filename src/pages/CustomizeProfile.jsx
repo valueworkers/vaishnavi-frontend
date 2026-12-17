@@ -1,12 +1,46 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { FiCamera, FiUser, FiMail, FiPhone, FiMapPin, FiSave, FiEye, FiEyeOff } from 'react-icons/fi'
-import axios from 'axios'
+import { FiCamera, FiUser, FiMail, FiPhone, FiMapPin, FiSave, FiEye, FiEyeOff, FiLoader } from 'react-icons/fi'
+import { changePassword, getProfile, mirrorProfileIntoAuthUser, updateProfile } from '../api/profileApi'
+import { tenantLogout } from '../api/tenantAuth'
+import { compressFileForUpload } from '../utils/compressUploadFiles'
+
+const DEFAULT_AVATAR =
+  'https://ui-avatars.com/api/?name=Vaishnavi+Medicare&background=14b8a6&color=fff'
+
+function parseNameParts(fullName = '') {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return { first_name: '', middle_name: '', last_name: '' }
+  if (parts.length === 1) return { first_name: parts[0], middle_name: '', last_name: '' }
+  if (parts.length === 2) return { first_name: parts[0], middle_name: '', last_name: parts[1] }
+  return {
+    first_name: parts[0],
+    middle_name: parts.slice(1, -1).join(' '),
+    last_name: parts[parts.length - 1],
+  }
+}
+
+function friendlyError(error, fallback) {
+  const data = error?.response?.data
+  if (!data) return error?.message || fallback
+  if (typeof data === 'string' && data.trim()) return data.trim()
+  if (typeof data.detail === 'string') return data.detail
+  if (typeof data.message === 'string') return data.message
+  if (Array.isArray(data.new_password) && data.new_password[0]) return String(data.new_password[0])
+  if (typeof data === 'object') {
+    const key = Object.keys(data)[0]
+    const val = data[key]
+    if (Array.isArray(val) && val[0]) return String(val[0])
+    if (typeof val === 'string') return val
+  }
+  return fallback
+}
 
 const CustomizeProfile = () => {
   const navigate = useNavigate()
-  const [avatarUrl, setAvatarUrl] = useState('https://ui-avatars.com/api/?name=Vaishnavi Medicare+User&background=14b8a6&color=fff')
+  const [avatarUrl, setAvatarUrl] = useState(DEFAULT_AVATAR)
   const [selectedAvatarFile, setSelectedAvatarFile] = useState(null)
+  const [compressingAvatar, setCompressingAvatar] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [status, setStatus] = useState({ type: '', message: '' })
   const [changePasswordStatus, setChangePasswordStatus] = useState({ type: '', message: '' })
@@ -36,32 +70,25 @@ const CustomizeProfile = () => {
   useEffect(() => {
     const fetchProfile = async () => {
       try {
-        const access = localStorage.getItem('access_token')
-        if (!access) return
-
-        const response = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/accounts/profile/`, {
-          headers: { Authorization: `Bearer ${access}` },
-        })
-
-        const user = response.data?.user || response.data || {}
+        if (!localStorage.getItem('access_token')) return
+        const data = await getProfile()
+        const user = data?.user || data || {}
         const fullName = [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' ')
-
         setForm({
           fullName: fullName || '',
           email: user.email || '',
           phone: user.mobile_number || '',
           address: user.address || '',
-          instagram: response.data?.instagram || '',
-          twitter: response.data?.twitter || '',
-          linkedin: response.data?.linkedin || '',
+          instagram: data?.instagram || user.instagram || '',
+          twitter: data?.twitter || user.twitter || '',
+          linkedin: data?.linkedin || user.linkedin || '',
         })
-
         const avatarCandidate =
-          response.data?.profile_pic ||
+          data?.profile_pic ||
           user.profile_pic ||
-          response.data?.avatar ||
+          data?.avatar ||
           user.avatar ||
-          response.data?.profile_picture ||
+          data?.profile_picture ||
           user.profile_picture
         if (avatarCandidate) setAvatarUrl(avatarCandidate)
       } catch (error) {
@@ -71,31 +98,37 @@ const CustomizeProfile = () => {
     fetchProfile()
   }, [])
 
-  const parseNameParts = (fullName = '') => {
-    const parts = fullName.trim().split(/\s+/).filter(Boolean)
-    if (parts.length === 0) return { firstName: '', middleName: '', lastName: '' }
-    if (parts.length === 1) return { firstName: parts[0], middleName: '', lastName: '' }
-    if (parts.length === 2) return { firstName: parts[0], middleName: '', lastName: parts[1] }
-    return {
-      firstName: parts[0],
-      middleName: parts.slice(1, -1).join(' '),
-      lastName: parts[parts.length - 1],
+  const onAvatarChange = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setCompressingAvatar(true)
+    setStatus({ type: '', message: '' })
+    try {
+      const result = await compressFileForUpload(file, { maxDimension: 1024 })
+      const nextFile = result?.file || file
+      setSelectedAvatarFile(nextFile)
+      setAvatarUrl(URL.createObjectURL(nextFile))
+    } catch (err) {
+      console.error('Avatar compress failed:', err)
+      setSelectedAvatarFile(file)
+      setAvatarUrl(URL.createObjectURL(file))
+    } finally {
+      setCompressingAvatar(false)
     }
   }
 
   const handleSave = async () => {
-    const access = localStorage.getItem('access_token')
-    if (!access) {
+    if (!localStorage.getItem('access_token')) {
       setStatus({ type: 'error', message: 'Please log in to update your profile.' })
       return
     }
 
-    const { firstName, middleName, lastName } = parseNameParts(form.fullName)
-
+    const { first_name, middle_name, last_name } = parseNameParts(form.fullName)
     const payload = {
-      first_name: firstName,
-      middle_name: middleName,
-      last_name: lastName,
+      first_name,
+      middle_name,
+      last_name,
       email: form.email,
       mobile_number: form.phone,
       address: form.address,
@@ -104,66 +137,18 @@ const CustomizeProfile = () => {
       linkedin: form.linkedin,
     }
 
-    if (avatarUrl && !avatarUrl.startsWith('https://ui-avatars.com') && !avatarUrl.startsWith('blob:')) {
-      payload.avatar = avatarUrl
-    }
-
     try {
       setIsSaving(true)
       setStatus({ type: '', message: '' })
-      const requestBody = selectedAvatarFile
-        ? (() => {
-            const formData = new FormData()
-            formData.append('first_name', payload.first_name || '')
-            formData.append('middle_name', payload.middle_name || '')
-            formData.append('last_name', payload.last_name || '')
-            formData.append('email', payload.email || '')
-            formData.append('mobile_number', payload.mobile_number || '')
-            formData.append('address', payload.address || '')
-            formData.append('instagram', payload.instagram || '')
-            formData.append('twitter', payload.twitter || '')
-            formData.append('linkedin', payload.linkedin || '')
-            formData.append('profile_pic', selectedAvatarFile)
-            return formData
-          })()
-        : payload
-
-      const response = await axios.put(`${import.meta.env.VITE_BASEURL_CARE}/accounts/profile/`, requestBody, {
-        headers: { Authorization: `Bearer ${access}` },
-      })
-      
-      // Update authUser in localStorage with the updated profile data
-      const updatedUser = response.data?.user || response.data || {}
-      const currentAuthUser = JSON.parse(localStorage.getItem('authUser') || '{}')
-      
-      // Merge updated fields with existing authUser data
-      const updatedAuthUser = {
-        ...currentAuthUser,
-        first_name: updatedUser.first_name || currentAuthUser.first_name,
-        middle_name: updatedUser.middle_name || currentAuthUser.middle_name,
-        last_name: updatedUser.last_name || currentAuthUser.last_name,
-        email: updatedUser.email || currentAuthUser.email,
-        mobile_number: updatedUser.mobile_number || currentAuthUser.mobile_number,
-        address: updatedUser.address || currentAuthUser.address,
-        profile_pic: updatedUser.profile_pic || response.data?.profile_pic || currentAuthUser.profile_pic,
-        avatar: updatedUser.avatar || response.data?.avatar || currentAuthUser.avatar,
-        profile_picture: updatedUser.profile_picture || response.data?.profile_picture || currentAuthUser.profile_picture,
-      }
-      
-      localStorage.setItem('authUser', JSON.stringify(updatedAuthUser))
-      
-      // Dispatch event to notify NavBar and other components
-      window.dispatchEvent(new Event('auth-changed'))
+      const response = await updateProfile(payload, { profilePic: selectedAvatarFile || undefined })
+      mirrorProfileIntoAuthUser(response, form)
       setSelectedAvatarFile(null)
-      
       setStatus({ type: 'success', message: 'Profile updated successfully.' })
     } catch (error) {
-      console.error('Error saving profile:', error)
-      const message =
-        error.response?.data?.message ||
-        error.response?.data?.detail ||
-        'Unable to save your profile. Please try again.'
-      setStatus({ type: 'error', message })
+      setStatus({
+        type: 'error',
+        message: friendlyError(error, 'Unable to save your profile. Please try again.'),
+      })
     } finally {
       setIsSaving(false)
     }
@@ -173,8 +158,7 @@ const CustomizeProfile = () => {
     setPasswordForm((prev) => ({ ...prev, [key]: value }))
 
   const handleChangePassword = async () => {
-    const access = localStorage.getItem('access_token')
-    if (!access) {
+    if (!localStorage.getItem('access_token')) {
       setChangePasswordStatus({ type: 'error', message: 'Please log in to change your password.' })
       return
     }
@@ -185,46 +169,32 @@ const CustomizeProfile = () => {
     }
 
     if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      setChangePasswordStatus({ type: 'error', message: 'New password and confirm password do not match.' })
+      setChangePasswordStatus({
+        type: 'error',
+        message: 'New password and confirm password do not match.',
+      })
       return
     }
 
     try {
       setIsChangingPassword(true)
       setChangePasswordStatus({ type: '', message: '' })
-
-      await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/accounts/change-password/`,
-        {
-          old_password: passwordForm.oldPassword,
-          new_password: passwordForm.newPassword,
-          new_password_confirm: passwordForm.confirmPassword,
-        },
-        { headers: { Authorization: `Bearer ${access}` } }
-      )
-
+      await changePassword({
+        old_password: passwordForm.oldPassword,
+        new_password: passwordForm.newPassword,
+      })
       setPasswordForm({ oldPassword: '', newPassword: '', confirmPassword: '' })
-      setChangePasswordStatus({ type: 'success', message: 'Password changed successfully. Logging out...' })
-
-      // Force fresh login after password update.
-      localStorage.removeItem('authUser')
-      localStorage.removeItem('authTokens')
-      localStorage.removeItem('access_token')
-      localStorage.removeItem('refresh_token')
-      localStorage.removeItem('user_type')
-      window.dispatchEvent(new Event('auth-changed'))
-
-      window.alert('Password changed successfully. Please login with your new credentials.')
+      setChangePasswordStatus({
+        type: 'success',
+        message: 'Password changed successfully. Logging out…',
+      })
+      await tenantLogout()
       navigate('/login', { replace: true })
     } catch (error) {
-      console.error('Error changing password:', error)
-      const apiData = error.response?.data
-      const message =
-        apiData?.message ||
-        apiData?.detail ||
-        (Array.isArray(apiData?.new_password) ? apiData.new_password[0] : '') ||
-        'Unable to change password. Please try again.'
-      setChangePasswordStatus({ type: 'error', message })
+      setChangePasswordStatus({
+        type: 'error',
+        message: friendlyError(error, 'Unable to change password. Please try again.'),
+      })
     } finally {
       setIsChangingPassword(false)
     }
@@ -232,228 +202,206 @@ const CustomizeProfile = () => {
 
   return (
     <div className="min-h-screen bg-slate-50">
-      <div className="max-w-4xl mx-auto px-4 py-6">
+      <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
         <div className="mb-6">
           <h1 className="text-2xl font-bold text-slate-900">Customize Profile</h1>
-          <p className="text-slate-500 mt-1">Update your personal information and profile picture</p>
+          <p className="mt-1 text-slate-500">Update your personal information and profile picture</p>
         </div>
 
-        <div className="bg-white rounded-3xl shadow-sm border border-slate-100 p-6">
-          <div className="flex flex-col sm:flex-row gap-6">
+        <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-sm">
+          <div className="flex flex-col gap-6 sm:flex-row">
             <div className="sm:w-1/3">
-              <div className="relative w-36 h-36 rounded-full overflow-hidden mx-auto sm:mx-0 shadow-inner border border-slate-100">
-                <img src={avatarUrl} alt="avatar" className="w-full h-full object-cover" />
-                <label className="absolute bottom-2 right-2 bg-teal-600 text-white rounded-full p-2 cursor-pointer shadow-lg">
-                  <FiCamera />
+              <div className="relative mx-auto h-36 w-36 overflow-hidden rounded-full border border-slate-100 shadow-inner sm:mx-0">
+                <img src={avatarUrl} alt="Profile" className="h-full w-full object-cover" />
+                <label className="absolute bottom-2 right-2 cursor-pointer rounded-full bg-teal-600 p-2 text-white shadow-lg hover:bg-teal-700 focus-within:outline-none focus-within:ring-2 focus-within:ring-teal-500">
+                  {compressingAvatar ? (
+                    <FiLoader className="h-[18px] w-[18px] animate-spin" aria-hidden />
+                  ) : (
+                    <FiCamera className="h-[18px] w-[18px]" aria-hidden />
+                  )}
+                  <span className="sr-only">Upload profile photo</span>
                   <input
                     type="file"
                     accept="image/*"
                     className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0]
-                      if (file) {
-                        setSelectedAvatarFile(file)
-                        setAvatarUrl(URL.createObjectURL(file))
-                      }
-                    }}
+                    disabled={compressingAvatar || isSaving}
+                    onChange={onAvatarChange}
                   />
                 </label>
               </div>
+              <p className="mt-2 text-center text-xs text-slate-500 sm:text-left">
+                Photos are compressed to max 1024px before upload.
+              </p>
             </div>
 
-            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid flex-1 grid-cols-1 gap-4 sm:grid-cols-2">
+              <IconField
+                id="profile-full-name"
+                label="Full Name"
+                icon={<FiUser className="text-slate-400" aria-hidden />}
+                value={form.fullName}
+                onChange={(v) => update('fullName', v)}
+                placeholder="Your name"
+              />
+              <IconField
+                id="profile-email"
+                label="Email"
+                type="email"
+                icon={<FiMail className="text-slate-400" aria-hidden />}
+                value={form.email}
+                onChange={(v) => update('email', v)}
+                placeholder="Email address"
+              />
+              <IconField
+                id="profile-phone"
+                label="Phone"
+                type="tel"
+                icon={<FiPhone className="text-slate-400" aria-hidden />}
+                value={form.phone}
+                onChange={(v) => update('phone', v)}
+                placeholder="Phone number"
+              />
+              <IconField
+                id="profile-address"
+                label="Address"
+                icon={<FiMapPin className="text-slate-400" aria-hidden />}
+                value={form.address}
+                onChange={(v) => update('address', v)}
+                placeholder="Address"
+              />
               <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Full Name</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <FiUser className="text-slate-400" />
-                  <input
-                    value={form.fullName}
-                    onChange={(e) => update('fullName', e.target.value)}
-                    placeholder="Your name"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Email</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <FiMail className="text-slate-400" />
-                  <input
-                    value={form.email}
-                    onChange={(e) => update('email', e.target.value)}
-                    placeholder="Email address"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Phone</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <FiPhone className="text-slate-400" />
-                  <input
-                    value={form.phone}
-                    onChange={(e) => update('phone', e.target.value)}
-                    placeholder="Phone number"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Address</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <FiMapPin className="text-slate-400" />
-                  <input
-                    value={form.address}
-                    onChange={(e) => update('address', e.target.value)}
-                    placeholder="Address"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Instagram</label>
+                <label htmlFor="profile-instagram" className="mb-1 block text-sm font-medium text-slate-600">
+                  Instagram
+                </label>
                 <input
+                  id="profile-instagram"
                   value={form.instagram}
                   onChange={(e) => update('instagram', e.target.value)}
                   placeholder="@yourhandle"
-                  className="w-full p-2 border border-slate-200 rounded-xl outline-none text-slate-900"
+                  className="w-full rounded-xl border border-slate-200 p-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-teal-500"
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Twitter</label>
+                <label htmlFor="profile-twitter" className="mb-1 block text-sm font-medium text-slate-600">
+                  Twitter
+                </label>
                 <input
+                  id="profile-twitter"
                   value={form.twitter}
                   onChange={(e) => update('twitter', e.target.value)}
                   placeholder="@yourhandle"
-                  className="w-full p-2 border border-slate-200 rounded-xl outline-none text-slate-900"
+                  className="w-full rounded-xl border border-slate-200 p-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-teal-500"
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block text-sm font-medium text-slate-600 mb-1">LinkedIn</label>
+                <label htmlFor="profile-linkedin" className="mb-1 block text-sm font-medium text-slate-600">
+                  LinkedIn
+                </label>
                 <input
+                  id="profile-linkedin"
                   value={form.linkedin}
                   onChange={(e) => update('linkedin', e.target.value)}
                   placeholder="Profile URL"
-                  className="w-full p-2 border border-slate-200 rounded-xl outline-none text-slate-900"
+                  className="w-full rounded-xl border border-slate-200 p-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-teal-500"
                 />
               </div>
             </div>
           </div>
 
-          <div className="mt-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            {status.message && (
+          <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            {status.message ? (
               <div
-                className={`flex-1 rounded-2xl px-4 py-3 text-sm ${
-                  status.type === 'success' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-600'
+                role="status"
+                className={`flex-1 rounded-2xl border px-4 py-3 text-sm ${
+                  status.type === 'success'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-rose-200 bg-rose-50 text-rose-700'
                 }`}
               >
                 {status.message}
               </div>
+            ) : (
+              <div className="flex-1" />
             )}
             <button
+              type="button"
               onClick={handleSave}
-              disabled={isSaving}
-              className="px-5 py-3 rounded-full bg-teal-600 text-white font-semibold hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2 justify-center"
+              disabled={isSaving || compressingAvatar}
+              className="inline-flex items-center justify-center gap-2 rounded-full bg-teal-600 px-5 py-3 text-sm font-semibold text-white hover:bg-teal-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <FiSave className="w-4 h-4" />
-              {isSaving ? 'Saving...' : 'Save Profile'}
+              {isSaving ? <FiLoader className="h-4 w-4 animate-spin" aria-hidden /> : <FiSave className="h-4 w-4" aria-hidden />}
+              {isSaving ? 'Saving…' : 'Save Profile'}
             </button>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-slate-200">
+          <div className="mt-8 border-t border-slate-200 pt-6">
             <h2 className="text-lg font-semibold text-slate-900">Change Password</h2>
-            <p className="text-sm text-slate-500 mt-1">Use your current password and set a new one.</p>
+            <p className="mt-1 text-sm text-slate-500">
+              After a successful change you will be signed out and sent to login.
+            </p>
 
-            <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Old Password</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <input
-                    type={showPasswords.oldPassword ? 'text' : 'password'}
-                    value={passwordForm.oldPassword}
-                    onChange={(e) => updatePasswordField('oldPassword', e.target.value)}
-                    placeholder="Enter old password"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShowPasswords((prev) => ({ ...prev, oldPassword: !prev.oldPassword }))
-                    }
-                    className="text-slate-500 hover:text-slate-700"
-                    aria-label={showPasswords.oldPassword ? 'Hide old password' : 'Show old password'}
-                  >
-                    {showPasswords.oldPassword ? <FiEyeOff /> : <FiEye />}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">New Password</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <input
-                    type={showPasswords.newPassword ? 'text' : 'password'}
-                    value={passwordForm.newPassword}
-                    onChange={(e) => updatePasswordField('newPassword', e.target.value)}
-                    placeholder="Enter new password"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShowPasswords((prev) => ({ ...prev, newPassword: !prev.newPassword }))
-                    }
-                    className="text-slate-500 hover:text-slate-700"
-                    aria-label={showPasswords.newPassword ? 'Hide new password' : 'Show new password'}
-                  >
-                    {showPasswords.newPassword ? <FiEyeOff /> : <FiEye />}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-600 mb-1">Confirm Password</label>
-                <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 bg-white">
-                  <input
-                    type={showPasswords.confirmPassword ? 'text' : 'password'}
-                    value={passwordForm.confirmPassword}
-                    onChange={(e) => updatePasswordField('confirmPassword', e.target.value)}
-                    placeholder="Confirm new password"
-                    className="w-full p-2 outline-none text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShowPasswords((prev) => ({
-                        ...prev,
-                        confirmPassword: !prev.confirmPassword,
-                      }))
-                    }
-                    className="text-slate-500 hover:text-slate-700"
-                    aria-label={showPasswords.confirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                  >
-                    {showPasswords.confirmPassword ? <FiEyeOff /> : <FiEye />}
-                  </button>
-                </div>
-              </div>
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <PasswordField
+                id="old-password"
+                label="Old Password"
+                value={passwordForm.oldPassword}
+                show={showPasswords.oldPassword}
+                onToggle={() =>
+                  setShowPasswords((prev) => ({ ...prev, oldPassword: !prev.oldPassword }))
+                }
+                onChange={(v) => updatePasswordField('oldPassword', v)}
+                placeholder="Enter old password"
+              />
+              <PasswordField
+                id="new-password"
+                label="New Password"
+                value={passwordForm.newPassword}
+                show={showPasswords.newPassword}
+                onToggle={() =>
+                  setShowPasswords((prev) => ({ ...prev, newPassword: !prev.newPassword }))
+                }
+                onChange={(v) => updatePasswordField('newPassword', v)}
+                placeholder="Enter new password"
+              />
+              <PasswordField
+                id="confirm-password"
+                label="Confirm Password"
+                value={passwordForm.confirmPassword}
+                show={showPasswords.confirmPassword}
+                onToggle={() =>
+                  setShowPasswords((prev) => ({
+                    ...prev,
+                    confirmPassword: !prev.confirmPassword,
+                  }))
+                }
+                onChange={(v) => updatePasswordField('confirmPassword', v)}
+                placeholder="Confirm new password"
+              />
             </div>
 
-            <div className="mt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              {changePasswordStatus.message && (
+            <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              {changePasswordStatus.message ? (
                 <div
-                  className={`flex-1 rounded-2xl px-4 py-3 text-sm ${
+                  role="status"
+                  className={`flex-1 rounded-2xl border px-4 py-3 text-sm ${
                     changePasswordStatus.type === 'success'
-                      ? 'bg-emerald-50 text-emerald-700'
-                      : 'bg-rose-50 text-rose-600'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-700'
                   }`}
                 >
                   {changePasswordStatus.message}
                 </div>
+              ) : (
+                <div className="flex-1" />
               )}
               <button
+                type="button"
                 onClick={handleChangePassword}
                 disabled={isChangingPassword}
-                className="px-5 py-3 rounded-full bg-teal-600 text-white font-semibold hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2 justify-center"
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-teal-600 px-5 py-3 text-sm font-semibold text-white hover:bg-teal-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {isChangingPassword ? 'Changing...' : 'Change Password'}
+                {isChangingPassword ? <FiLoader className="h-4 w-4 animate-spin" aria-hidden /> : null}
+                {isChangingPassword ? 'Changing…' : 'Change Password'}
               </button>
             </div>
           </div>
@@ -463,5 +411,54 @@ const CustomizeProfile = () => {
   )
 }
 
-export default CustomizeProfile
+function IconField({ id, label, icon, value, onChange, placeholder, type = 'text' }) {
+  return (
+    <div>
+      <label htmlFor={id} className="mb-1 block text-sm font-medium text-slate-600">
+        {label}
+      </label>
+      <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 focus-within:ring-2 focus-within:ring-teal-500">
+        {icon}
+        <input
+          id={id}
+          type={type}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className="w-full p-2.5 text-slate-900 outline-none"
+        />
+      </div>
+    </div>
+  )
+}
 
+function PasswordField({ id, label, value, onChange, show, onToggle, placeholder }) {
+  return (
+    <div>
+      <label htmlFor={id} className="mb-1 block text-sm font-medium text-slate-600">
+        {label}
+      </label>
+      <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 focus-within:ring-2 focus-within:ring-teal-500">
+        <input
+          id={id}
+          type={show ? 'text' : 'password'}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className="w-full p-2.5 text-slate-900 outline-none"
+          autoComplete="new-password"
+        />
+        <button
+          type="button"
+          onClick={onToggle}
+          className="text-slate-500 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+          aria-label={show ? `Hide ${label}` : `Show ${label}`}
+        >
+          {show ? <FiEyeOff /> : <FiEye />}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+export default CustomizeProfile

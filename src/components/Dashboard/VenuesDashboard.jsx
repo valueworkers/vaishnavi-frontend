@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { FaMapMarkerAlt, FaParking, FaMotorcycle, FaCarAlt, FaPlus, FaEdit, FaTrash, FaBed, FaBuilding } from 'react-icons/fa';
+import { FiColumns, FiDownload, FiEdit2, FiEye, FiMoreVertical, FiPlus, FiRefreshCw, FiSearch, FiTrash2, FiX } from 'react-icons/fi';
 import { TiTick, TiTimes } from 'react-icons/ti';
 import { IoIosPerson, IoIosPeople } from 'react-icons/io';
 import { IoClose } from 'react-icons/io5';
 import { MdTableRestaurant } from 'react-icons/md';
 import { MdTableBar } from 'react-icons/md';
+import * as XLSX from 'xlsx';
 import classroomTable from '../../assets/class.svg';
 import { hasOwnerPrivileges } from '../../utils/authRoles';
 import rectTable from '../../assets/6-table.svg';
@@ -17,6 +19,49 @@ import { useDispatch } from 'react-redux';
 import { setVenues as setVenuesRedux, setLoading, setError } from '../../store/slices/venuesSlice.js';
 import AlertModal from '../AlertModal';
 import { compressFileForUpload } from '../../utils/compressUploadFiles';
+import { btnGhost, btnPrimary, btnSecondary, fieldClass, tableHeadClass, tableWrapClass } from '../../utils/ui';
+import PageHeader from '../wix-ui/PageHeader';
+import { EmptyState, ErrorState, LoadingState } from '../wix-ui/PageState';
+
+const VENUE_COLUMNS = [
+  { id: 'venue', label: 'Venue', locked: true },
+  { id: 'type', label: 'Type' },
+  { id: 'locality', label: 'Locality' },
+  { id: 'capacity', label: 'Capacity' },
+  { id: 'facilities', label: 'Facilities' },
+  { id: 'status', label: 'Status' },
+  { id: 'actions', label: 'Actions', locked: true },
+];
+
+const DEFAULT_VISIBLE_COLS = Object.fromEntries(VENUE_COLUMNS.map((c) => [c.id, true]));
+const DEFAULT_VENUE_COL_ORDER = VENUE_COLUMNS.map((c) => c.id);
+const VENUE_COL_VIS_KEY = 'venuesDashboard_columnVisibility';
+const VENUE_COL_ORDER_KEY = 'venuesDashboard_columnOrder';
+
+function venueFacilitiesText(venue) {
+  const rooms = Number(venue.rooms) || 0;
+  const floors = Number(venue.floors) || 0;
+  const bike = Number(venue.bikeParking) || 0;
+  const car = Number(venue.carParking) || 0;
+  return `Rooms ${rooms} - Floors ${floors} - Park 2W ${bike} - 4W ${car}`;
+}
+
+function venueTypeLabel(venue, venueTypeMap) {
+  const fromMap = venue?.id != null ? venueTypeMap.get(String(venue.id)) : '';
+  const raw =
+    venue.location_type ||
+    venue.locality_type ||
+    venue.venueType ||
+    venue.venue_type ||
+    fromMap ||
+    '';
+  return String(raw || '—').replace(/_/g, ' ').toUpperCase();
+}
+
+function venueThumb(venue) {
+  const list = venue.photos?.length ? venue.photos : venue.imgList || [];
+  return list[0] || '';
+}
 
 const seatingIcon = type => {
   switch(type) {
@@ -291,7 +336,84 @@ const VenuesDashboard = () => {
   const [imageViewerPhotos, setImageViewerPhotos] = useState([]);
   const [imageViewerIndex, setImageViewerIndex] = useState(0);
   const [imageViewerTitle, setImageViewerTitle] = useState('');
-  
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showColumnChooser, setShowColumnChooser] = useState(false);
+  const [draggedColumn, setDraggedColumn] = useState(null);
+  const [visibleCols, setVisibleCols] = useState(() => {
+    try {
+      const saved = localStorage.getItem(VENUE_COL_VIS_KEY);
+      if (saved) return { ...DEFAULT_VISIBLE_COLS, ...JSON.parse(saved) };
+    } catch {
+      /* ignore */
+    }
+    return { ...DEFAULT_VISIBLE_COLS };
+  });
+  const [columnOrder, setColumnOrder] = useState(() => {
+    try {
+      const saved = localStorage.getItem(VENUE_COL_ORDER_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length) {
+          const missing = DEFAULT_VENUE_COL_ORDER.filter((id) => !parsed.includes(id));
+          return [...parsed.filter((id) => DEFAULT_VENUE_COL_ORDER.includes(id)), ...missing];
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return [...DEFAULT_VENUE_COL_ORDER];
+  });
+  const [listError, setListError] = useState('');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VENUE_COL_VIS_KEY, JSON.stringify(visibleCols));
+    } catch {
+      /* ignore */
+    }
+  }, [visibleCols]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VENUE_COL_ORDER_KEY, JSON.stringify(columnOrder));
+    } catch {
+      /* ignore */
+    }
+  }, [columnOrder]);
+
+  const visibleColumns = useMemo(
+    () =>
+      columnOrder
+        .filter((id) => visibleCols[id] !== false)
+        .map((id) => VENUE_COLUMNS.find((c) => c.id === id))
+        .filter(Boolean),
+    [columnOrder, visibleCols]
+  );
+
+  const handleHeaderDragStart = (e, index) => {
+    setDraggedColumn(index);
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleHeaderDragOver = (e, index) => {
+    e.preventDefault();
+    if (draggedColumn == null || draggedColumn === index) return;
+    const visibleIds = visibleColumns.map((c) => c.id);
+    const draggedId = visibleIds[draggedColumn];
+    const targetId = visibleIds[index];
+    if (!draggedId || !targetId) return;
+    const next = [...columnOrder];
+    const from = next.indexOf(draggedId);
+    const to = next.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    next.splice(from, 1);
+    next.splice(to, 0, draggedId);
+    setColumnOrder(next);
+    setDraggedColumn(index);
+  };
+
+  const handleHeaderDragEnd = () => setDraggedColumn(null);
+
   // Track venueType locally (not sent to API) - keyed by venue ID (as string)
   // Initialize from localStorage
   const [venueTypeMap, setVenueTypeMap] = useState(() => {
@@ -391,7 +513,7 @@ const VenuesDashboard = () => {
       try {
         setIsLoadingVenues(true);
         dispatch(setLoading(true));
-        const response = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/management/venues/`, config);
+        const response = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`, config);
         
         // Extract venues from response.data.results
         const venuesData = response.data?.results || response.data || [];
@@ -508,6 +630,48 @@ const VenuesDashboard = () => {
 
   const canManageVenues = useMemo(() => hasOwnerPrivileges(authUser), [authUser]);
 
+  const filteredVenues = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return venues;
+    return venues.filter((v) => {
+      const hay = [
+        v.name,
+        v.locality,
+        v.buildingName,
+        v.city,
+        venueTypeLabel(v, venueTypeMap),
+        venueFacilitiesText(v),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [venues, searchQuery, venueTypeMap]);
+
+  const shownColCount = useMemo(
+    () => VENUE_COLUMNS.filter((c) => visibleCols[c.id] !== false).length,
+    [visibleCols]
+  );
+
+  const exportVenuesExcel = useCallback(() => {
+    const rows = filteredVenues.map((v) => ({
+      Name: v.name || '',
+      Building: v.buildingName || '',
+      Type: venueTypeLabel(v, venueTypeMap),
+      Locality: v.locality || '',
+      Capacity: v.capacity ?? '',
+      Facilities: venueFacilitiesText(v),
+      Status: v.enabled === false ? 'Inactive' : 'Active',
+      City: v.city || '',
+      State: v.state || '',
+    }));
+    const sheet = XLSX.utils.json_to_sheet(rows);
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, sheet, 'Venues');
+    XLSX.writeFile(book, `venues-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }, [filteredVenues, venueTypeMap]);
+
   // Helper function to check if a venue is Medi care (formerly Senior Care)
   const isSeniorCareVenue = (venue) => {
     if (!venue || !venue.id) return false;
@@ -613,7 +777,7 @@ const VenuesDashboard = () => {
 
       // Fetch venue details from API
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/venues/${venue.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/${venue.id}/`,
         config
       );
 
@@ -703,7 +867,7 @@ const VenuesDashboard = () => {
     try {
       // Make DELETE API call
       await axios.delete(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/venues/${selectedVenueForDelete.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/${selectedVenueForDelete.id}/`,
         config
       );
 
@@ -886,14 +1050,14 @@ const VenuesDashboard = () => {
       if (selectedVenueForEdit?.id) {
         // Update existing venue using PATCH
         response = await axios.patch(
-          `${import.meta.env.VITE_BASEURL_CARE}/management/venues/${selectedVenueForEdit.id}/`,
+          `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/${selectedVenueForEdit.id}/`,
           formData,
           config
         );
       } else {
         // Create new venue using POST
         response = await axios.post(
-          `${import.meta.env.VITE_BASEURL_CARE}/management/venues/`,
+          `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`,
           formData,
           config
         );
@@ -924,7 +1088,7 @@ const VenuesDashboard = () => {
         const getConfig = access
           ? { headers: { Authorization: `Bearer ${access}` }, params: { page: pagination.current_page || 1 } }
           : { params: { page: pagination.current_page || 1 } };
-        const venuesResponse = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/management/venues/`, getConfig);
+        const venuesResponse = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`, getConfig);
         const venuesData = venuesResponse.data?.results || venuesResponse.data || [];
         
         // Update pagination info
@@ -1103,288 +1267,389 @@ const VenuesDashboard = () => {
     return () => window.removeEventListener('keydown', handleImageViewerKeys);
   }, [showImageViewer, imageViewerPhotos.length]);
 
-  // Pagination handlers
-  const handlePageChange = (newPage) => {
-    if (newPage >= 1 && newPage <= pagination.total_pages && newPage !== pagination.current_page) {
-      const access = localStorage.getItem("access_token");
+  const fetchVenuesPage = useCallback(
+    (page = 1, search = searchQuery) => {
+      const access = localStorage.getItem('access_token');
+      const params = { page };
+      const q = String(search || '').trim();
+      if (q) params.search = q;
       const config = access
-        ? { 
-            headers: { Authorization: `Bearer ${access}` },
-            params: { page: newPage }
-          }
-        : { params: { page: newPage } };
-      
+        ? { headers: { Authorization: `Bearer ${access}` }, params }
+        : { params };
+
       setIsLoadingVenues(true);
-      axios.get(`${import.meta.env.VITE_BASEURL_CARE}/management/venues/`, config)
-        .then(response => {
+      setListError('');
+      axios
+        .get(`${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`, config)
+        .then((response) => {
           const venuesData = response.data?.results || response.data || [];
-          
-          // Update pagination info
           if (response.data) {
             setPagination({
               count: response.data.count || 0,
               total_pages: response.data.total_pages || 1,
-              current_page: response.data.current_page || newPage,
+              current_page: response.data.current_page || page,
               next: response.data.next || null,
-              previous: response.data.previous || null
+              previous: response.data.previous || null,
             });
           }
-          
           const normalizedVenues = venuesData.map(normalizeVenue);
           setVenues(normalizedVenues);
           dispatch(setVenuesRedux(normalizedVenues));
-          
-          // Update selected seating
-          setSelectedSeating(normalizedVenues.map(v => 
-            v.seatingArrangements && v.seatingArrangements.length > 0 
-              ? v.seatingArrangements[0] 
-              : seatingOptions[0]
-          ));
-          
+          setSelectedSeating(
+            normalizedVenues.map((v) =>
+              v.seatingArrangements && v.seatingArrangements.length > 0
+                ? v.seatingArrangements[0]
+                : seatingOptions[0]
+            )
+          );
           setIsLoadingVenues(false);
         })
-        .catch(error => {
-          console.error("Error fetching venues:", error);
+        .catch((error) => {
+          console.error('Error fetching venues:', error);
           setIsLoadingVenues(false);
+          setListError('Could not load venues. Please try again.');
           dispatch(setError(error.message || 'Failed to fetch venues'));
         });
+    },
+    [dispatch, searchQuery]
+  );
+
+  const handlePageChange = (newPage) => {
+    if (newPage >= 1 && newPage <= (pagination.total_pages || 1)) {
+      fetchVenuesPage(newPage, searchQuery);
     }
   };
 
+  const iconBtnClass =
+    'inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-stone-300 bg-white text-stone-700 transition-colors hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600/40 disabled:opacity-50';
+
   return (
     <>
-    <div className="py-3 px-1">
-      <div className="max-w-5xl mx-auto">
-        {canManageVenues && (
-          <div className="mb-3 flex justify-end gap-2">
-            <button
-              onClick={handleAddVenue}
-              className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-sm font-semibold shadow flex items-center gap-2"
-            >
-              <FaPlus className="w-4 h-4" />
-              Add Venue
-            </button>
-          </div>
-        )}
-        
-        <div className="flex flex-col gap-2">
-          {isLoadingVenues ? (
-            <div className="bg-white rounded-lg p-8 text-center">
-              <div className="flex flex-col items-center justify-center gap-3">
-                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-                <p className="text-gray-600">Loading venues...</p>
-                <p className="text-sm text-gray-400">Fetching data...</p>
-              </div>
-            </div>
-          ) : venues.length === 0 ? (
-            <div className="bg-white rounded-lg p-8 text-center text-gray-600">No venues found.</div>
-          ) : (
-            venues.map((venue, i) => (
-              <div key={venue.id || venue.name} className="bg-white rounded-lg flex flex-row items-center overflow-hidden shadow border border-gray-200 min-h-[90px] p-0 md:p-0">
-                {/* Image carousel */}
-                {(() => {
-                  const photoList = (venue.photos && venue.photos.length > 0) ? venue.photos : ((venue.imgList && venue.imgList.length > 0) ? venue.imgList : ['https://via.placeholder.com/300']);
-                  const venueKey = venue.id ?? venue.name ?? i;
-                  const currentIndex = Math.min(Math.max(0, venuePhotoIndex[venueKey] ?? 0), photoList.length - 1);
-                  const setIndex = (next) => {
-                    setVenuePhotoIndex(prev => ({ ...prev, [venueKey]: next }));
-                  };
-                  const goPrev = () => setIndex(currentIndex <= 0 ? photoList.length - 1 : currentIndex - 1);
-                  const goNext = () => setIndex(currentIndex >= photoList.length - 1 ? 0 : currentIndex + 1);
-                  const hasMultiple = photoList.length > 1;
-                  return (
-                    <div className="relative w-32 md:w-40 h-24 md:h-40 rounded-l-lg overflow-hidden shrink-0 bg-gray-100">
-                      <img
-                        src={photoList[currentIndex]}
-                        alt={`${venue.name} photo ${currentIndex + 1}`}
-                        className="object-cover w-full h-full cursor-zoom-in"
+    <div className="flex min-w-0 flex-col gap-4">
+      <PageHeader
+        eyebrow="Organization"
+        eyebrowClassName="text-[11px] font-bold uppercase tracking-wide text-amber-700"
+        title="Venues"
+        description="Clinics and care venues for your organization."
+      />
+
+      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-2">
+        {canManageVenues ? (
+          <button
+            type="button"
+            onClick={handleAddVenue}
+            className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#1f2937] px-3.5 text-sm font-semibold text-white hover:bg-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500/40"
+          >
+            <FiPlus className="h-4 w-4" aria-hidden />
+            Add venue
+          </button>
+        ) : null}
+        <div className="relative min-w-0 flex-1">
+          <FiSearch className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" aria-hidden />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                fetchVenuesPage(1, searchQuery);
+              }
+            }}
+            placeholder="Search venues..."
+            className={`${fieldClass} h-10 py-0 pl-8`}
+            aria-label="Search venues"
+          />
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => fetchVenuesPage(pagination.current_page || 1, searchQuery)}
+            disabled={isLoadingVenues}
+            className={iconBtnClass}
+            aria-label="Refresh venues"
+            title="Refresh"
+          >
+            <FiRefreshCw className={`h-4 w-4 ${isLoadingVenues ? 'animate-spin' : ''}`} aria-hidden />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowColumnChooser(true)}
+            className={iconBtnClass}
+            aria-label="Column chooser"
+            title="Column Chooser"
+          >
+            <FiColumns className="h-4 w-4" aria-hidden />
+          </button>
+          <button
+            type="button"
+            onClick={exportVenuesExcel}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 text-sm font-semibold text-white hover:bg-emerald-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+          >
+            <FiDownload className="h-3.5 w-3.5" aria-hidden />
+            Export Excel
+          </button>
+          <span className="whitespace-nowrap text-xs text-slate-500">
+            {shownColCount} of {VENUE_COLUMNS.length} shown
+          </span>
+        </div>
+      </div>
+
+      {isLoadingVenues ? (
+        <LoadingState label="Loading venues…" />
+      ) : listError ? (
+        <ErrorState message={listError} onRetry={() => fetchVenuesPage(pagination.current_page || 1)} />
+      ) : filteredVenues.length === 0 ? (
+        <EmptyState
+          title={searchQuery.trim() ? 'No matching venues' : 'No venues found'}
+          description={
+            searchQuery.trim()
+              ? 'Try a different search term.'
+              : 'Add a venue to get started.'
+          }
+          actionLabel={canManageVenues && !searchQuery.trim() ? 'Add venue' : undefined}
+          onAction={canManageVenues && !searchQuery.trim() ? handleAddVenue : undefined}
+        />
+      ) : (
+        <div className={`${tableWrapClass} min-w-0 max-w-full overflow-x-auto`}>
+          <table className="min-w-[600px] w-full text-left text-xs text-slate-700">
+            <thead className={tableHeadClass}>
+              <tr>
+                {visibleColumns.map((col, index) => (
+                  <th
+                    key={col.id}
+                    draggable
+                    onDragStart={(e) => handleHeaderDragStart(e, index)}
+                    onDragOver={(e) => handleHeaderDragOver(e, index)}
+                    onDragEnd={handleHeaderDragEnd}
+                    className={`cursor-grab select-none px-3 py-2.5 font-semibold uppercase tracking-wider active:cursor-grabbing ${
+                      col.id === 'actions' ? 'text-right' : ''
+                    } ${draggedColumn === index ? 'bg-indigo-50 opacity-70' : ''}`}
+                    title="Drag to reorder"
+                  >
+                    <span className={`inline-flex items-center gap-1 ${col.id === 'actions' ? 'justify-end' : ''}`}>
+                      <FiMoreVertical className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden />
+                      <span>{col.label}</span>
+                    </span>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {filteredVenues.map((venue, i) => {
+                const thumb = venueThumb(venue);
+                const photos = venue.photos?.length ? venue.photos : venue.imgList || [];
+                const cellMap = {
+                  venue: (
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {thumb ? (
+                        <img
+                          src={thumb}
+                          alt=""
+                          className="h-10 w-10 shrink-0 rounded-md border border-stone-200 object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-stone-200 bg-stone-50 text-stone-400">
+                          <FaBuilding className="h-4 w-4" aria-hidden />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-900" title={venue.name}>
+                          {venue.name || '—'}
+                        </div>
+                        <div className="truncate text-[11px] text-slate-500" title={venue.buildingName || venue.city}>
+                          {venue.buildingName || venue.city || '—'}
+                        </div>
+                      </div>
+                    </div>
+                  ),
+                  type: (
+                    <span className="whitespace-nowrap uppercase tracking-wide text-slate-600">
+                      {venueTypeLabel(venue, venueTypeMap)}
+                    </span>
+                  ),
+                  locality: (
+                    <span className="block max-w-[10rem] truncate" title={venue.locality}>
+                      {venue.locality || '—'}
+                    </span>
+                  ),
+                  capacity: <span className="whitespace-nowrap">{venue.capacity ?? '—'}</span>,
+                  facilities: (
+                    <span
+                      className="block max-w-[14rem] text-[11px] leading-snug text-slate-600"
+                      title={venueFacilitiesText(venue)}
+                    >
+                      {venueFacilitiesText(venue)}
+                    </span>
+                  ),
+                  status: (
+                    <span
+                      className={`inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                        venue.enabled === false
+                          ? 'bg-slate-100 text-slate-600'
+                          : 'bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {venue.enabled === false ? 'Inactive' : 'Active'}
+                    </span>
+                  ),
+                  actions: (
+                    <div className="inline-flex items-center gap-0.5">
+                      {canManageVenues ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleEditVenue(venue);
+                          }}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-stone-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                          aria-label={`Edit ${venue.name}`}
+                        >
+                          <FiEdit2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          openImageViewer(photoList, currentIndex, venue.name);
+                          openImageViewer(
+                            photos.length ? photos : [thumb].filter(Boolean),
+                            0,
+                            venue.name
+                          );
                         }}
-                      />
-                      <span className="absolute left-2 bottom-2 bg-black/80 text-white px-2 py-0.5 text-xs rounded font-semibold">
-                        {currentIndex + 1} / {photoList.length}
-                      </span>
-                      {hasMultiple && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); goPrev(); }}
-                            className="absolute left-1 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center text-sm font-bold shadow transition-colors"
-                            aria-label="Previous photo"
-                          >
-                            ‹
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); goNext(); }}
-                            className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center text-sm font-bold shadow transition-colors"
-                            aria-label="Next photo"
-                          >
-                            ›
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  );
-                })()}
-                {/* Info */}
-                <div className="flex-1 px-3 py-1.5 flex flex-col gap-0.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 mb-0">
-                    <span className="font-semibold text-black text-sm truncate">{venue.name}</span>
-                    <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${venue.enabled !== false ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600'}`}>
-                      {venue.enabled === false ? 'Hidden' : 'Active'}
-                    </span>
-                    <FaMapMarkerAlt className="ml-2 text-blue-700 h-3 w-3" />
-                    <span className="text-xs text-gray-800">{venue.locality}</span>
-                    <div className="flex items-center ml-2 group relative">
-                      <IoIosPerson className="text-gray-700 h-4.5 w-4.5" />
-                      <span className="text-xs text-black ml-1">{Math.min(100, venue.capacity || 0)}</span>
-                      <span className="absolute bottom-full left-1/2 transform -translate-x-1/2 mb-1 px-2 py-1 bg-gray-800 text-white text-xs rounded opacity-0 group-hover:opacity-100 pointer-events-none whitespace-nowrap transition-opacity z-10">
-                        Minimum Persons
-                      </span>
-                    </div>
-                    <div className="flex items-center ml-2 group relative">
-                      <IoIosPeople className="text-gray-700 h-4.5 w-4.5" />
-                      <span className="text-xs text-black ml-1">{venue.capacity || venue.maxPax || 0}</span>
-                      <span className="absolute bottom-full left-1/2 transform -translate-x-1/2 mb-1 px-2 py-1 bg-gray-800 text-white text-xs rounded opacity-0 group-hover:opacity-100 pointer-events-none whitespace-nowrap transition-opacity z-10">
-                        Maximum Persons
-                      </span>
-                    </div>
-                    {(Number(venue.rooms) || 0) > 0 && <span className="text-xs ml-2 text-black">Rooms {venue.rooms}</span>}
-                    {(Number(venue.floors) || 0) > 0 && <span className="text-xs ml-2 text-black">Floors {venue.floors}</span>}
-                    {(venue.bikeParking > 0 || venue.carParking > 0) && (
-                      <>
-                        <FaParking className="ml-2 text-gray-700 h-3.5 w-3.5"/>
-                        {venue.bikeParking > 0 && (
-                          <>
-                            <FaMotorcycle className="h-4 w-4 text-gray-700" />
-                            <span className="text-xs text-black">{venue.bikeParking}</span>
-                          </>
-                        )}
-                        {venue.carParking > 0 && (
-                          <>
-                            <FaCarAlt className="ml-2 text-gray-700 h-3.5 w-3.5" />
-                            <span className="text-xs text-black ">{venue.carParking}</span>
-                          </>
-                        )}
-                      </>
-                    )}
-                  </div>
-                  {/* Amenities - Only show if amenities exist */}
-                  {venue.amenities && venue.amenities.length > 0 && (
-                    <div className="mt-1 text-xs">
-                      <div className="text-[10px] text-gray-600 font-medium mb-1">Amenities:</div>
-                      <div className="flex flex-wrap gap-1">
-                        {venue.amenities.slice(0, 2).map(am => (
-                          <span key={am} className="bg-gray-100 rounded px-2 py-1 font-medium text-gray-700 text-xs">
-                            {formatAmenityName(am)}
-                          </span>
-                        ))}
-                        {venue.amenities.length > 2 && (
-                          <button
-                            onClick={() => openAmenitiesModal(venue.amenities)}
-                            className="text-xs text-blue-600 hover:text-blue-800 underline cursor-pointer"
-                          >
-                            +{venue.amenities.length - 2} more
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-                {/* Price/Select */}
-                <div className="flex flex-col justify-between items-end h-full pl-2 pr-3 py-1 min-w-[100px]">
-                  {/* <div className="text-xl text-black font-bold whitespace-nowrap">{venue.price} <span className="text-xs font-normal">/ Pax</span></div>
-                  <div className="text-[11px] text-gray-600 -mt-0.5 mb-1">Inclusive of food</div> */}
-                  <div className="flex flex-col gap-1">
-                    {canManageVenues && (
-                      <div className="flex gap-1">
-                        <button onClick={() => handleEditVenue(venue)} className="bg-yellow-500 hover:bg-yellow-600 text-white text-xs px-4 py-1.5 rounded-md font-semibold shadow flex items-center gap-1 justify-center">
-                          <FaEdit className="w-3 h-3" />
-                          Edit
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-stone-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                        aria-label={`View photos for ${venue.name}`}
+                      >
+                        <FiEye className="h-3.5 w-3.5" />
+                      </button>
+                      {canManageVenues ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteVenue(venue);
+                          }}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-rose-600 hover:bg-rose-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                          aria-label={`Delete ${venue.name}`}
+                        >
+                          <FiTrash2 className="h-3.5 w-3.5" />
                         </button>
-                        <button onClick={() => handleDeleteVenue(venue)} className="bg-red-600 hover:bg-red-700 text-white text-xs px-4 py-1.5 rounded-md font-semibold shadow flex items-center gap-1 justify-center">
-                          <FaTrash className="w-3 h-3" />
-                          Delete
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))
+                      ) : null}
+                    </div>
+                  ),
+                };
+                return (
+                  <tr
+                    key={venue.id || venue.name || i}
+                    className="border-t border-stone-100 hover:bg-stone-50/80"
+                  >
+                    {visibleColumns.map((col) => (
+                      <td
+                        key={col.id}
+                        className={`px-3 py-2.5 ${col.id === 'actions' ? 'text-right' : ''}`}
+                      >
+                        {cellMap[col.id]}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {pagination.count > 0 && (
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-xs text-slate-500">
+            Showing page {pagination.current_page} of {pagination.total_pages || 1} (
+            {pagination.count} total venues)
+          </p>
+          {pagination.total_pages > 1 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handlePageChange(pagination.current_page - 1)}
+                disabled={!pagination.previous || isLoadingVenues}
+                className={btnGhost}
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePageChange(pagination.current_page + 1)}
+                disabled={!pagination.next || isLoadingVenues}
+                className={btnGhost}
+              >
+                Next
+              </button>
+            </div>
           )}
         </div>
-        
-        {/* Pagination Controls */}
-        {pagination.count > 0 && (
-          <div className="mt-4 flex flex-col sm:flex-row items-center justify-between bg-white rounded-lg p-4 border border-gray-200 shadow-sm">
-            <div className="text-sm text-gray-600 mb-2 sm:mb-0">
-              Showing page {pagination.current_page} of {pagination.total_pages || 1} ({pagination.count} total venues)
+      )}
+
+      {showColumnChooser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-lg bg-white shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="venue-col-chooser-title">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
+              <h3 id="venue-col-chooser-title" className="text-sm font-semibold text-slate-900">
+                Column Chooser
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowColumnChooser(false)}
+                className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                aria-label="Close"
+              >
+                <FiX className="h-4 w-4" />
+              </button>
             </div>
-            {pagination.total_pages > 1 && (
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => handlePageChange(pagination.current_page - 1)}
-                  disabled={!pagination.previous || isLoadingVenues}
-                  className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-3">
+              <p className="mb-2 px-2 text-[11px] text-slate-400">
+                Toggle visibility. Drag table headers to reorder.
+              </p>
+              {VENUE_COLUMNS.map((col) => (
+                <label
+                  key={col.id}
+                  className="flex items-center gap-3 rounded-md px-2 py-2 text-sm text-slate-700 hover:bg-slate-50"
                 >
-                  Previous
-                </button>
-                
-                {/* Page Numbers */}
-                <div className="flex items-center gap-1">
-                  {Array.from({ length: pagination.total_pages }, (_, i) => i + 1)
-                    .filter(page => {
-                      // Show first page, last page, current page, and pages around current
-                      const current = pagination.current_page;
-                      const total = pagination.total_pages;
-                      return (
-                        page === 1 ||
-                        page === total ||
-                        (page >= current - 1 && page <= current + 1)
-                      );
-                    })
-                    .map((page, index, array) => {
-                      // Add ellipsis if there's a gap
-                      const prevPage = array[index - 1];
-                      const showEllipsisBefore = prevPage && page - prevPage > 1;
-                      
-                      return (
-                        <React.Fragment key={page}>
-                          {showEllipsisBefore && (
-                            <span className="px-2 py-1 text-gray-500">...</span>
-                          )}
-                          <button
-                            onClick={() => handlePageChange(page)}
-                            disabled={isLoadingVenues}
-                            className={`px-3 py-2 text-sm font-medium rounded-md ${
-                              page === pagination.current_page
-                                ? 'bg-blue-600 text-white'
-                                : 'text-gray-700 bg-white border border-gray-300 hover:bg-gray-50'
-                            } disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white`}
-                          >
-                            {page}
-                          </button>
-                        </React.Fragment>
-                      );
-                    })}
-                </div>
-                
-                <button
-                  onClick={() => handlePageChange(pagination.current_page + 1)}
-                  disabled={!pagination.next || isLoadingVenues}
-                  className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
-                >
-                  Next
-                </button>
-              </div>
-            )}
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-slate-300 text-ink focus:ring-brand-600"
+                    checked={visibleCols[col.id] !== false}
+                    disabled={col.locked}
+                    onChange={() => {
+                      if (col.locked) return;
+                      setVisibleCols((prev) => ({ ...prev, [col.id]: prev[col.id] === false }));
+                    }}
+                  />
+                  <span>
+                    {col.label}
+                    {col.locked ? <span className="ml-1 text-[10px] text-slate-400">(locked)</span> : null}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-slate-100 px-5 py-3">
+              <button
+                type="button"
+                className={btnSecondary}
+                onClick={() => {
+                  setVisibleCols({ ...DEFAULT_VISIBLE_COLS });
+                  setColumnOrder([...DEFAULT_VENUE_COL_ORDER]);
+                }}
+              >
+                Reset
+              </button>
+              <button type="button" className={btnPrimary} onClick={() => setShowColumnChooser(false)}>
+                Done
+              </button>
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
+
 
       {/* Add Venue Modal */}
       {showAddModal && (

@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { Suspense, lazy, useEffect } from 'react'
 import NavBar from './components/NavBar'
 import BookCareModal from './components/BookCareModal'
@@ -13,6 +13,7 @@ const MyBookings = lazy(() => import('./pages/MyBookings'))
 const MyOrders = lazy(() => import('./pages/MyOrders'))
 const Settings = lazy(() => import('./pages/Settings'))
 const CustomizeProfile = lazy(() => import('./pages/CustomizeProfile'))
+const AccessHub = lazy(() => import('./pages/AccessHub'))
 const CreatePersona = lazy(() => import('./pages/CreatePersona'))
 const PersonaPermissions = lazy(() => import('./pages/PersonaPermissions'))
 const Payment = lazy(() => import('./pages/Payment'))
@@ -104,6 +105,12 @@ const SEO_CONFIG = {
     keywords: 'custom profile, care preferences',
     index: false,
   },
+  '/access': {
+    title: 'Roles & Assignments | Vaishnavi Medicare',
+    description: 'Manage roles, co-owners, and ops admin assignments.',
+    keywords: 'roles, assignments, co-owners, access, permissions',
+    index: false,
+  },
   '/create-persona': {
     title: 'Create Persona | Vaishnavi Medicare',
     description: 'Master Admin page to create Owner or Tenant Manager accounts.',
@@ -130,8 +137,14 @@ const SEO_CONFIG = {
   },
   '/login': {
     title: 'Login | Vaishnavi Medicare',
-    description: 'Log in to manage your care bookings and dashboard.',
-    keywords: 'login, account access',
+    description: 'Log in with password or OTP to manage care bookings and dashboard.',
+    keywords: 'login, otp login, account access',
+    index: false,
+  },
+  '/signup': {
+    title: 'Create account | Vaishnavi Medicare',
+    description: 'Create a customer account for Vaishnavi Medicare.',
+    keywords: 'signup, create account, register',
     index: false,
   },
   '/reset-password': {
@@ -274,11 +287,19 @@ function App() {
               <Route path="/my-orders" element={<MyOrders />} />
               <Route path="/settings" element={<Settings />} />
               <Route path="/customize-profile" element={<CustomizeProfile />} />
+              <Route path="/account" element={<Navigate to="/customize-profile" replace />} />
+              <Route path="/profile" element={<Navigate to="/customize-profile" replace />} />
+              <Route path="/my-tenants" element={<Navigate to="/customize-profile" replace />} />
+              <Route path="/access" element={<AccessHub />} />
+              <Route path="/roles" element={<Navigate to="/access" replace />} />
+              <Route path="/role-assignments" element={<Navigate to="/access?tab=assignments" replace />} />
+              <Route path="/co-owners" element={<Navigate to="/access?tab=co-owners" replace />} />
               <Route path="/create-persona" element={<CreatePersona />} />
               <Route path="/create-owner" element={<CreatePersona />} />
               <Route path="/persona-permissions" element={<PersonaPermissions />} />
               <Route path="/pay" element={<Payment />} />
               <Route path="/login" element={<Login />} />
+              <Route path="/signup" element={<Login />} />
               <Route path="/reset-password" element={<ResetPassowrd />} />
               <Route path="/booking" element={<BookingDashboard />} />
             </Routes>

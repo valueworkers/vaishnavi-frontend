@@ -31,6 +31,10 @@ Create a `.env` file in the project root (same level as `package.json`):
 ```env
 VITE_BASEURL_CARE=<your-backend-api-base-url>
 
+# Server-only — Wix Catalog for Admin → Resources (never use VITE_ prefix)
+# WIX_API_KEY=<wix-api-key>
+# WIX_SITE_ID=<wix-site-id>
+
 # Optional — EMR patient records (defaults to browser storage until API exists)
 # VITE_ERM_RECORDS_MODE=api
 
@@ -40,7 +44,8 @@ VITE_BASEURL_CARE=<your-backend-api-base-url>
 # VITE_FACEBOOK_URL=https://www.facebook.com/profile.php?id=61587404186700
 # VITE_INSTAGRAM_URL=https://www.instagram.com/vaishnavimedicare/?theme=dark
 ```
-> ⚠️ `.env` is not committed to version control. Ask your team lead for the correct backend URL.
+> ⚠️ `.env` is not committed to version control. Ask your team lead for the correct backend URL and Wix credentials.
+> `WIX_API_KEY` / `WIX_SITE_ID` stay on the server (Vite middleware locally; Vercel env + `/api/products` in production). They are never exposed to the browser bundle.
 
 **Step 4 — Start the dev server**
 ```bash
@@ -64,6 +69,7 @@ App runs at `http://localhost:5173`
 ```env
 VITE_BASEURL_CARE=https://api.yourdomain.com
 ```
+On the host (e.g. Vercel project env), also set server-only `WIX_API_KEY` and `WIX_SITE_ID` if using Admin → Resources.
 > ⚠️ The backend URL is baked into the bundle at build time — double-check before building.
 
 **Step 2 — Install dependencies**

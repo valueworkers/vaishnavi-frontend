@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { hasOwnerPrivileges, getUserType, USER_TYPES } from '../../utils/authRoles';
+import { hasOwnerPrivileges, getUserType, isOpsRole, USER_TYPES } from '../../utils/authRoles';
 
 // Lazy load all dashboard components to prevent unnecessary API calls
 const VenuesDashboard = lazy(() => import('./VenuesDashboard'));
@@ -35,7 +35,7 @@ const sidebarItems = [
   { key: 'services', label: <><span className="font-semibold">Services</span></>, component: ServiceDashboard },
   { key: 'resources', label: <><span className="font-semibold">Resources</span></>, component: ResourcesDashboard },
   // EMR: in base nav for staff/manager/owner/master-admin (see filteredSidebarItems).
-  { key: 'emr', label: <><span className="font-semibold">EMR</span></>, component: EMR },
+  { key: 'emr', label: <><span className="font-semibold">Document Manager</span></>, component: EMR },
   { key: 'analytics', label: <><span className="font-semibold">Analytics</span></>, component: null, hasDropdown: true },
   { key: 'manage-staff', label: <><span className="font-semibold">Manage Staff</span></>, component: null, hasDropdown: true },
 ];
@@ -120,11 +120,11 @@ const MainDashboard = () => {
     }
   }, [manageStaffDropdown, manageCustomerDropdown, analyticsDropdown]);
 
-  // Filter sidebar items based on user type
+  // Filter sidebar items based on user type (§5.2)
   const filteredSidebarItems = useMemo(() => {
     const userType = getUserType(authUser);
-    // MASTER_ADMIN and VSRE_OWNER: all tabs (base + owner-only).
-    if (hasOwnerPrivileges(userType)) {
+    // Owner / Tenant Admin / Master / Ops Admin (+ Ops Manager / unknown): full set + owner-only.
+    if (!userType || hasOwnerPrivileges(userType) || isOpsRole(userType)) {
       return [...sidebarItems, ...ownerOnlyItems];
     }
     if (userType === USER_TYPES.VSRE_STAFF) {
@@ -132,11 +132,10 @@ const MainDashboard = () => {
       return [...base, staffOnlyItem];
     }
     if (userType === USER_TYPES.VSRE_MANAGER) {
-      // Manager can see manage-staff but only staff option
-      const base = sidebarItems;
-      return [...base, staffOnlyItem];
+      // Manager: ops set (no owner-only) + My Schedule
+      return [...sidebarItems, staffOnlyItem];
     }
-    return sidebarItems;
+    return [...sidebarItems, ...ownerOnlyItems];
   }, [authUser]);
 
   // Read section from URL parameter on mount

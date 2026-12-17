@@ -1,4 +1,6 @@
 import axios from 'axios';
+import { getTenantHeaders, TENANT_HEADER, resolveCurrentTenantSlug } from './tenantHeader';
+import { rewriteCareApiUrl } from './apiPathRewrite';
 
 // Create a custom event to trigger the login modal
 export const showLoginModal = () => {
@@ -96,15 +98,24 @@ const refreshAccessToken = async () => {
   }
 };
 
-// Request interceptor to add access token to requests
+// Request interceptor: rewrite legacy CARE paths, attach X-Tenant + Bearer
 axios.interceptors.request.use(
   (config) => {
+    if (config.url) {
+      config.url = rewriteCareApiUrl(config.url);
+    }
+
+    const tenantHeaders = getTenantHeaders();
+    config.headers = config.headers || {};
+    if (!config.headers[TENANT_HEADER] && !config.headers['x-tenant']) {
+      config.headers[TENANT_HEADER] = tenantHeaders[TENANT_HEADER] || resolveCurrentTenantSlug();
+    }
+
     const accessToken = localStorage.getItem('access_token');
-    
     if (accessToken && !config.headers.Authorization) {
       config.headers.Authorization = `Bearer ${accessToken}`;
     }
-    
+
     return config;
   },
   (error) => {

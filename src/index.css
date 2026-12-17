@@ -1,4 +1,18 @@
 @import "tailwindcss";
+
+@theme {
+  --color-brand-50: #f0fdfa;
+  --color-brand-600: #0d9488;
+  --color-brand-700: #0f766e;
+  --color-brand-800: #115e59;
+  --color-ink: #0f172a;
+  --color-ink-hover: #1e293b;
+}
+
+html {
+  font-size: 15px;
+}
+
 :root {
   font-family: 'Inter', system-ui, Avenir, Helvetica, Arial, sans-serif;
   line-height: 1.5;
@@ -9,6 +23,8 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  --color-ink: #0f172a;
+  --color-ink-hover: #1e293b;
 }
 
 body {
@@ -122,5 +138,35 @@ html, body {
   .hero-social-icon,
   .hero-social-icon--live > .hero-social-glyph {
     animation: none !important;
+  }
+}
+
+/* Month-end invoice: if user Ctrl+P on the editor modal, print only the preview sheet. */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  .inventory-invoice-print,
+  .inventory-invoice-print * {
+    visibility: visible !important;
+  }
+  .inventory-invoice-print {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 12mm !important;
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  .inventory-invoice-print table {
+    page-break-inside: auto;
+  }
+  .inventory-invoice-print tr {
+    page-break-inside: avoid;
   }
 }

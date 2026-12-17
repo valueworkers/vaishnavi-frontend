@@ -115,7 +115,7 @@ function resolvePaginatedUrl(pageUrl, root) {
   return `${r}${path}`;
 }
 
-const ANALYSIS_INVOICES_PATH = "/analysis/invoices/";
+const ANALYSIS_INVOICES_PATH = "/api/analytics/invoices/";
 const BOOKING_TYPE_FILTER_PARAM = "secondary_order__primary_order__booking_type";
 const BOOKING_TYPE_FILTER_OPTIONS = [
   { value: "", label: "All locations" },
@@ -2273,7 +2273,7 @@ export default function PaymentMaster() {
     setIsMonthlyApiLoading(true);
     setMonthlyApiError("");
     try {
-      const url = `${root}/analysis/payment-master/month-wise-performance/`;
+      const url = `${root}/api/analytics/payment-master/month-wise-performance/`;
       const res = await axios.get(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
         // Whole-year API call: pass selected year + year_type (CY/FY).
@@ -2366,7 +2366,7 @@ export default function PaymentMaster() {
     setIsDailyLoading(true);
     setDailyError("");
     try {
-      const url = `${root}/analysis/payment-master/daily-collection/`;
+      const url = `${root}/api/analytics/payment-master/daily-collection/`;
       const res = await axios.get(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
         params: { year: parsed.year, month: parsed.month },
@@ -2400,7 +2400,7 @@ export default function PaymentMaster() {
     setIsModesLoading(true);
     setModesError("");
     try {
-      const url = `${root}/analysis/payment-master/payment-mode-analytics/`;
+      const url = `${root}/api/analytics/payment-master/payment-mode-analytics/`;
       const parsed = monthKeyToYearMonthApi(selectedMonthKey);
       const params =
         showAllMonths

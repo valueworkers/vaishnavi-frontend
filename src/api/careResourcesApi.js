@@ -1,0 +1,646 @@
+import axios from 'axios'
+
+const base = () => String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '')
+
+function authHeaders(extra = {}) {
+  const accessToken = localStorage.getItem('access_token')
+  if (!accessToken) return { ...extra }
+  return { Authorization: `Bearer ${accessToken}`, ...extra }
+}
+
+function listFrom(payload) {
+  if (Array.isArray(payload)) return payload
+  if (Array.isArray(payload?.results)) return payload.results
+  if (Array.isArray(payload?.data)) return payload.data
+  if (Array.isArray(payload?.resources)) return payload.resources
+  return []
+}
+
+function money2(value) {
+  const n = Number(value)
+  return Number.isFinite(n) ? n.toFixed(2) : '0.00'
+}
+
+function variantLabel(v) {
+  if (!v) return ''
+  if (v.label) return String(v.label)
+  if (v.specification) return String(v.specification)
+  const ov = v.option_values
+  if (ov && typeof ov === 'object' && !Array.isArray(ov)) {
+    const type = ov.Type || ov.type
+    const qty = ov.Quantity || ov.quantity
+    if (type || qty) return [type, qty].filter(Boolean).join(' / ')
+    return Object.entries(ov)
+      .filter(([k, val]) => val && !/^wix/i.test(k))
+      .map(([, val]) => val)
+      .join(' / ')
+  }
+  if (Array.isArray(v.choices)) {
+    return v.choices
+      .map((c) => c.choiceName || c.choice_name || c.name)
+      .filter(Boolean)
+      .join(' / ')
+  }
+  return v.name || `Variant ${v.id || ''}`
+}
+
+function normalizeVariant(v) {
+  if (!v) return null
+  return {
+    ...v,
+    id: v.id,
+    price: v.price ?? v.unit_price ?? '',
+    compareAtPrice: v.compare_at_price ?? v.compareAtPrice ?? '',
+    totalQuantity: v.total_quantity ?? v.totalQuantity ?? 0,
+    availableQuantity: v.available_quantity ?? v.availableQuantity ?? 0,
+    isActive: v.is_active !== false,
+    label: variantLabel(v),
+    option_values: v.option_values || {},
+  }
+}
+
+function normalizeResource(r) {
+  if (!r) return null
+  const variants = Array.isArray(r.variants) ? r.variants.map(normalizeVariant).filter(Boolean) : []
+  const prices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n))
+  const rent = r.rent_price_per_unit_per_day
+  const price =
+    prices.length > 0
+      ? Math.min(...prices)
+      : rent != null && rent !== ''
+        ? rent
+        : r.price ?? r.rate ?? ''
+  return {
+    ...r,
+    id: r.id,
+    name: r.name || r.title || `Resource ${r.id}`,
+    brand: r.brand || '',
+    category: r.category || '',
+    description: r.description || '',
+    address: r.address || '',
+    totalQuantity: r.total_quantity ?? r.totalQuantity ?? 0,
+    availableQuantity: r.available_quantity ?? r.availableQuantity ?? 0,
+    rentPrice: rent ?? '',
+    price,
+    priceMax: prices.length > 1 ? Math.max(...prices) : '',
+    isActive: r.is_active !== false && r.is_deleted !== true,
+    hasVariants: Boolean(r.has_variants) || variants.length > 0,
+    variants,
+    tags: Array.isArray(r.tags) ? r.tags : [],
+    photos: Array.isArray(r.photos) ? r.photos : [],
+    imageUrl: r.photos?.[0]?.url || r.image_url || r.imageUrl || '',
+  }
+}
+
+function normalizeMapping(m) {
+  if (!m) return null
+  const resource = typeof m.resource === 'object' ? m.resource : null
+  const patient = typeof m.patient === 'object' ? m.patient : null
+  const variant = typeof m.resource_variant === 'object' ? m.resource_variant : null
+  const qty = Number(m.quantity ?? m.qty) || 0
+  const rate = Number(m.unit_price ?? m.rate) || 0
+  const amount = Number(m.amount ?? m.total ?? qty * rate) || 0
+  const patientName =
+    patient
+      ? [patient.first_name, patient.middle_name, patient.last_name].filter(Boolean).join(' ') ||
+        patient.name ||
+        `Patient #${patient.id}`
+      : m.patient_name || `Patient #${m.patient}`
+  const resourceName = resource?.name || m.resource_name || m.description || 'Resource'
+  const variantLabelText =
+    m.resource_variant_label ||
+    (variant ? variantLabel(variant) : '') ||
+    ''
+  return {
+    ...m,
+    id: m.id,
+    date: m.date,
+    patientId: patient?.id ?? m.patient,
+    patient: patient?.id ?? m.patient,
+    patient_name: patientName,
+    patientName,
+    patientCode: patient?.patient_code || patient?.code || m.patient_code || m.patient,
+    resourceId: resource?.id ?? m.resource,
+    resource: resource?.id ?? m.resource,
+    resource_name: resourceName,
+    resourceName,
+    variantId: variant?.id ?? m.resource_variant ?? null,
+    resource_variant: variant?.id ?? m.resource_variant ?? null,
+    resource_variant_label: variantLabelText,
+    variantLabel: variantLabelText,
+    qty,
+    quantity: m.quantity ?? qty,
+    rate,
+    amount: m.amount ?? amount,
+    note: m.description || m.note || '',
+    kind: 'catalog',
+    itemName: resourceName,
+    description: m.description || '',
+    specification: m.specification || variantLabelText,
+    hsn_sac: m.hsn_sac || '9993',
+    lead_time: m.lead_time || '',
+    uom: m.uom || 'PCS',
+    unit_price: rate,
+    discount_percent: Number(m.discount_percent) || 0,
+    discount_amount: Number(m.discount_amount) || 0,
+    taxable_value: Number(m.taxable_value) || 0,
+    gst_rate: Number(m.gst_rate) || 0,
+    gstRate: Number(m.gst_rate) || 0,
+    cgst_rate: Number(m.cgst_rate ?? m.cgst) || 0,
+    sgst_rate: Number(m.sgst_rate ?? m.sgst) || 0,
+    igst_rate: Number(m.igst_rate ?? m.igst) || 0,
+    cgstRate: Number(m.cgst_rate ?? m.cgst) || 0,
+    sgstRate: Number(m.sgst_rate ?? m.sgst) || 0,
+    igstRate: Number(m.igst_rate ?? m.igst) || 0,
+    cgst_amount: Number(m.cgst_amount) || 0,
+    sgst_amount: Number(m.sgst_amount) || 0,
+    igst_amount: Number(m.igst_amount) || 0,
+    invoice: m.invoice ?? null,
+    invoice_number: m.invoice_number || '',
+    invoice_status: m.invoice_status || '',
+    line_type: m.line_type || 'resource',
+    position: m.position ?? '',
+    createdAt: m.created_at || m.createdAt || '',
+  }
+}
+
+function friendly(err, fallback) {
+  const data = err?.response?.data
+  const raw =
+    (typeof data?.detail === 'string' && data.detail) ||
+    (typeof data?.message === 'string' && data.message) ||
+    (typeof data === 'string' && data) ||
+    err?.message ||
+    ''
+  return String(raw).trim() || fallback
+}
+
+// ── Catalog Resources ───────────────────────────────────────────────
+
+export async function listCatalogResources({
+  page = 1,
+  pageSize = 50,
+  search = '',
+  category = '',
+  tags = '',
+  ordering = '-created_at',
+} = {}) {
+  const { data } = await axios.get(`${base()}/api/catalog/resources/`, {
+    headers: authHeaders(),
+    params: {
+      page,
+      page_size: pageSize,
+      search: search || undefined,
+      category: category || undefined,
+      tags: tags || undefined,
+      ordering: ordering || undefined,
+      is_active: true,
+    },
+  })
+  return {
+    results: listFrom(data).map(normalizeResource),
+    count: data?.count ?? listFrom(data).length,
+    next: data?.next || null,
+    previous: data?.previous || null,
+  }
+}
+
+export async function getCatalogResource(id) {
+  const { data } = await axios.get(`${base()}/api/catalog/resources/${id}/`, {
+    headers: authHeaders(),
+  })
+  return normalizeResource(data)
+}
+
+export async function createCatalogResource(payload) {
+  const { data } = await axios.post(`${base()}/api/catalog/resources/`, payload, {
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+  })
+  return normalizeResource(data)
+}
+
+export async function updateCatalogResource(id, payload) {
+  const { data } = await axios.patch(`${base()}/api/catalog/resources/${id}/`, payload, {
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+  })
+  return normalizeResource(data)
+}
+
+/** Full replace including variants sync. */
+export async function replaceCatalogResource(id, payload) {
+  const { data } = await axios.put(`${base()}/api/catalog/resources/${id}/`, payload, {
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+  })
+  return normalizeResource(data)
+}
+
+export function variantWriteBody(v) {
+  return {
+    option_values: v.option_values || {
+      Type: String(v.type || v.label || 'Default').trim() || 'Default',
+      Quantity: String(v.qtyLabel || v.quantityLabel || '1').trim() || '1',
+    },
+    price: money2(v.price),
+    compare_at_price: money2(v.compareAtPrice ?? v.compare_at_price ?? v.compare ?? 0),
+    total_quantity: Number(v.totalQuantity ?? v.total_quantity ?? v.stock) || 0,
+    available_quantity: Number(v.availableQuantity ?? v.available_quantity ?? v.stock) || 0,
+    is_active: v.isActive !== false && v.is_active !== false,
+  }
+}
+
+export async function deleteCatalogResource(id) {
+  await axios.delete(`${base()}/api/catalog/resources/${id}/`, {
+    headers: authHeaders(),
+  })
+}
+
+/**
+ * Upload a catalog photo for venue | service | resource.
+ * multipart: entity_type, object_id, image, is_primary
+ */
+export async function uploadCatalogPhoto({
+  entityType = 'resource',
+  objectId,
+  image,
+  isPrimary = false,
+} = {}) {
+  if (!objectId) throw new Error('object_id is required to upload a photo.')
+  if (!image) throw new Error('Choose an image file to upload.')
+  const form = new FormData()
+  form.append('entity_type', String(entityType || 'resource'))
+  form.append('object_id', String(objectId))
+  form.append('image', image)
+  form.append('is_primary', isPrimary ? 'true' : 'false')
+  const { data } = await axios.post(`${base()}/api/catalog/photos/upload/`, form, {
+    headers: authHeaders(),
+  })
+  return data
+}
+
+export async function setPrimaryCatalogPhoto(photoId) {
+  const { data } = await axios.patch(
+    `${base()}/api/catalog/photos/${photoId}/set-primary/`,
+    {},
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return data
+}
+
+export async function deleteCatalogPhoto(photoId) {
+  await axios.delete(`${base()}/api/catalog/photos/${photoId}/`, {
+    headers: authHeaders(),
+  })
+}
+
+export async function listCatalogResourcesDropdown() {
+  const { data } = await axios.get(`${base()}/api/catalog/resources/dropdown/`, {
+    headers: authHeaders(),
+  })
+  return listFrom(data).map(normalizeResource)
+}
+
+export async function listResourceVariants(resourceId, { page = 1, pageSize = 100 } = {}) {
+  const { data } = await axios.get(`${base()}/api/catalog/resources/${resourceId}/variants/`, {
+    headers: authHeaders(),
+    params: { page, page_size: pageSize, is_active: true },
+  })
+  return listFrom(data).map(normalizeVariant)
+}
+
+export async function createResourceVariant(resourceId, payload) {
+  const { data } = await axios.post(
+    `${base()}/api/catalog/resources/${resourceId}/variants/`,
+    payload,
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return normalizeVariant(data)
+}
+
+export async function updateResourceVariant(resourceId, variantId, payload) {
+  const { data } = await axios.patch(
+    `${base()}/api/catalog/resources/${resourceId}/variants/${variantId}/`,
+    payload,
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return normalizeVariant(data)
+}
+
+export async function deleteResourceVariant(resourceId, variantId) {
+  await axios.delete(`${base()}/api/catalog/resources/${resourceId}/variants/${variantId}/`, {
+    headers: authHeaders(),
+  })
+}
+
+export function buildCatalogResourceBody({
+  name,
+  brand = '',
+  category = '',
+  address = '',
+  description = '',
+  totalQuantity = 0,
+  availableQuantity = 0,
+  rentPrice = '0.00',
+  tags = [],
+  venue = null,
+  service = null,
+  variants = [],
+  isActive = true,
+}) {
+  return {
+    name: String(name || '').trim(),
+    brand: String(brand || '').trim(),
+    category: String(category || '').trim(),
+    address: String(address || '').trim(),
+    description: String(description || '').trim(),
+    total_quantity: Number(totalQuantity) || 0,
+    available_quantity: Number(availableQuantity) || 0,
+    rent_price_per_unit_per_day: money2(rentPrice),
+    tags: Array.isArray(tags) ? tags : [],
+    venue,
+    service,
+    is_active: isActive,
+    variants: (variants || []).map((v) => ({
+      ...(v.id ? { id: v.id } : {}),
+      option_values: v.option_values || { Type: v.label || 'Default', Quantity: '1' },
+      price: money2(v.price),
+      compare_at_price: money2(v.compareAtPrice || v.compare_at_price || 0),
+      total_quantity: Number(v.totalQuantity ?? v.total_quantity) || 0,
+      available_quantity: Number(v.availableQuantity ?? v.available_quantity) || 0,
+      is_active: v.isActive !== false && v.is_active !== false,
+    })),
+  }
+}
+
+// ── Patient resource mappings (Billing) ─────────────────────────────
+
+export async function listPatientResources({
+  page = 1,
+  pageSize = 50,
+  patient,
+  resource,
+  date,
+  dateGte,
+  dateLte,
+  year,
+  month,
+  search,
+  ordering = '-date',
+} = {}) {
+  const { data } = await axios.get(`${base()}/api/billing/patient-resources/`, {
+    headers: authHeaders(),
+    params: {
+      page,
+      page_size: pageSize,
+      patient: patient || undefined,
+      resource: resource || undefined,
+      date: date || undefined,
+      date__gte: dateGte || undefined,
+      date__lte: dateLte || undefined,
+      year: year || undefined,
+      month: month || undefined,
+      search: search || undefined,
+      ordering: ordering || undefined,
+    },
+  })
+  return {
+    results: listFrom(data).map(normalizeMapping),
+    count: data?.count ?? listFrom(data).length,
+    next: data?.next || null,
+  }
+}
+
+/** CARE billing FKs expect integer PKs (not Wix UUID strings). */
+function toCatalogPk(value) {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) {
+    throw new Error('Catalog resource id must be a numeric primary key.')
+  }
+  return n
+}
+
+/**
+ * Billing patient-resources only accepts CARE Catalog resource/variant PKs.
+ * For Wix (UUID) products, find-or-create a linked catalog resource tagged `wix:{productId}`.
+ */
+export async function resolveBillingResourcePks({
+  source,
+  resourceId,
+  variantId,
+  resourceName = '',
+  variantLabel = '',
+  unitPrice = 0,
+  wixProduct = null,
+} = {}) {
+  if (source === 'custom' || source === 'catalog') {
+    return {
+      resource: toCatalogPk(resourceId),
+      resource_variant:
+        variantId != null && variantId !== '' ? toCatalogPk(variantId) : null,
+    }
+  }
+
+  if (source !== 'wix') {
+    throw new Error('Only Wix and Custom API resources can be mapped right now.')
+  }
+
+  const wixTag = `wix:${resourceId}`
+  let catalog = null
+
+  try {
+    const byTag = await listCatalogResources({ page: 1, pageSize: 40, tags: wixTag })
+    catalog = (byTag.results || [])[0] || null
+    if (!catalog) {
+      const bySearch = await listCatalogResources({
+        page: 1,
+        pageSize: 40,
+        search: String(resourceName || '').trim() || wixTag,
+      })
+      catalog =
+        (bySearch.results || []).find((r) => (r.tags || []).includes(wixTag)) || null
+    }
+  } catch {
+    catalog = null
+  }
+
+  if (!catalog) {
+    try {
+      const dropdown = await listCatalogResourcesDropdown()
+      catalog = (dropdown || []).find((r) => (r.tags || []).includes(wixTag)) || null
+    } catch {
+      catalog = null
+    }
+  }
+
+  const wixVariants = Array.isArray(wixProduct?.variants) ? wixProduct.variants : []
+  const variantRows = (wixVariants.length ? wixVariants : [{ id: variantId, price: unitPrice, choices: [] }]).map(
+    (v) => {
+      const label =
+        (v.choices || []).map((c) => c.choiceName || c.choice_name).filter(Boolean).join(' / ') ||
+        v.label ||
+        'Default'
+      return {
+        option_values: {
+          Type: label,
+          Quantity: '1',
+          WixVariantId: String(v.id ?? ''),
+        },
+        price: v.price ?? unitPrice ?? 0,
+        compareAtPrice: v.compareAtPrice ?? v.compare_at_price ?? 0,
+        totalQuantity: Number(v.stockQuantity ?? v.available_quantity) || 0,
+        availableQuantity: Number(v.stockQuantity ?? v.available_quantity) || 0,
+        isActive: true,
+      }
+    }
+  )
+
+  if (!catalog) {
+    catalog = await createCatalogResource(
+      buildCatalogResourceBody({
+        name: wixProduct?.name || resourceName || 'Wix resource',
+        brand: wixProduct?.brand || 'Wix',
+        category: 'Wix',
+        address: '',
+        description: `Synced from Wix product ${resourceId}`,
+        totalQuantity: variantRows.reduce((s, v) => s + (Number(v.totalQuantity) || 0), 0),
+        availableQuantity: variantRows.reduce((s, v) => s + (Number(v.availableQuantity) || 0), 0),
+        rentPrice: unitPrice || wixProduct?.price || 0,
+        tags: [wixTag, 'wix'],
+        variants: variantRows,
+      })
+    )
+  }
+
+  let variants = Array.isArray(catalog.variants) ? catalog.variants : []
+  if (!variants.length && catalog.id) {
+    variants = await listResourceVariants(catalog.id).catch(() => [])
+  }
+
+  let matchedVariant = null
+  if (variantId != null && variantId !== '') {
+    matchedVariant =
+      variants.find((v) => String(v.option_values?.WixVariantId || '') === String(variantId)) ||
+      variants.find((v) => String(v.id) === String(variantId)) ||
+      null
+  }
+  if (!matchedVariant && variantLabel) {
+    const want = String(variantLabel).toLowerCase()
+    matchedVariant =
+      variants.find((v) => String(v.label || '').toLowerCase() === want) ||
+      variants.find((v) => String(v.option_values?.Type || '').toLowerCase() === want) ||
+      null
+  }
+  if (!matchedVariant && variants.length === 1) matchedVariant = variants[0]
+
+  if (!matchedVariant && (variantId || variantLabel)) {
+    matchedVariant = await createResourceVariant(
+      catalog.id,
+      variantWriteBody({
+        option_values: {
+          Type: variantLabel || 'Default',
+          Quantity: '1',
+          WixVariantId: String(variantId || ''),
+        },
+        price: unitPrice,
+        compareAtPrice: 0,
+        totalQuantity: 0,
+        availableQuantity: 0,
+        isActive: true,
+      })
+    )
+  }
+
+  return {
+    resource: toCatalogPk(catalog.id),
+    resource_variant: matchedVariant?.id != null ? toCatalogPk(matchedVariant.id) : null,
+  }
+}
+
+export async function createPatientResource(payload) {
+  const body = {
+    patient: String(payload.patient),
+    date: payload.date,
+    resource: toCatalogPk(payload.resource),
+    quantity: money2(payload.quantity),
+    uom: String(payload.uom || 'PCS').toUpperCase(),
+    unit_price: money2(payload.unit_price),
+    discount_percent: money2(payload.discount_percent ?? 0),
+    gst_rate: money2(payload.gst_rate ?? 0),
+    hsn_sac: String(payload.hsn_sac || '9993'),
+    specification: String(payload.specification || ''),
+    description: String(payload.description || ''),
+  }
+  if (payload.cgst_rate != null && payload.cgst_rate !== '') body.cgst_rate = money2(payload.cgst_rate)
+  if (payload.sgst_rate != null && payload.sgst_rate !== '') body.sgst_rate = money2(payload.sgst_rate)
+  if (payload.igst_rate != null && payload.igst_rate !== '') body.igst_rate = money2(payload.igst_rate)
+  if (payload.resource_variant != null && payload.resource_variant !== '') {
+    body.resource_variant = toCatalogPk(payload.resource_variant)
+  }
+  const { data } = await axios.post(`${base()}/api/billing/patient-resources/`, body, {
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+  })
+  return normalizeMapping(data)
+}
+
+export async function deletePatientResource(id) {
+  await axios.delete(`${base()}/api/billing/patient-resources/${id}/`, {
+    headers: authHeaders(),
+  })
+}
+
+// ── Resource invoices (Billing) ─────────────────────────────────────
+
+export async function getMonthEndResourceInvoice({ patient, year, month, billingMonth, invoiceId } = {}) {
+  const { data } = await axios.get(`${base()}/api/billing/resource-invoices/month-end/`, {
+    headers: authHeaders(),
+    params: {
+      patient,
+      year: year || undefined,
+      month: month || undefined,
+      billing_month: billingMonth || undefined,
+      invoice_id: invoiceId || undefined,
+    },
+  })
+  return data
+}
+
+export async function issueMonthEndResourceInvoice({ patient, billingMonth }) {
+  const { data } = await axios.post(
+    `${base()}/api/billing/resource-invoices/month-end/`,
+    { patient: String(patient), billing_month: billingMonth },
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return data
+}
+
+export async function listResourceInvoices({
+  page = 1,
+  pageSize = 40,
+  patient,
+  status,
+  year,
+  month,
+  search,
+  ordering = '-issue_date',
+} = {}) {
+  const { data } = await axios.get(`${base()}/api/billing/resource-invoices/`, {
+    headers: authHeaders(),
+    params: {
+      page,
+      page_size: pageSize,
+      patient: patient || undefined,
+      status: status || undefined,
+      year: year || undefined,
+      month: month || undefined,
+      search: search || undefined,
+      ordering: ordering || undefined,
+    },
+  })
+  return {
+    results: listFrom(data),
+    count: data?.count ?? listFrom(data).length,
+    next: data?.next || null,
+  }
+}
+
+export { money2, variantLabel, friendly as friendlyCareResourcesError, normalizeResource, normalizeVariant, normalizeMapping }

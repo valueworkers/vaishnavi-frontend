@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { emptyFaqContactsView, fetchFaqContacts } from '../api/faqContactsApi'
 
-/** Loads GET /faq/contacts/ for navbar / home contact + social links. */
+/** Loads GET /api/content/contacts/ for navbar / home contact + social links. */
 export const useFaqContacts = () => {
   const [contacts, setContacts] = useState(emptyFaqContactsView)
   const [isLoading, setIsLoading] = useState(true)

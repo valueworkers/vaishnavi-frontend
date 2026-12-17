@@ -21,42 +21,15 @@ const MONTH_OPTIONS = [
 
 const PAGE_SIZE_PRESETS = [20, 40, 60]
 
-/** Preferred display order when API returns these keys; unknown keys append automatically. */
-const COLUMN_LABEL_OVERRIDES = {
-  patient: 'Patient Id',
-  patient_id: 'Patient Id',
-  user_name: 'Customer',
-  booking_order_id: 'Booking Order',
-  booking_venue: 'Venue',
-  booking_locality: 'Locality',
-  booking_location_type: 'Location type',
-  booking_service: 'Service',
-  booking_package: 'Package',
-  paid_date: 'Paid Date',
-}
-
-const HIDDEN_COLUMN_KEYS = new Set([
-  'booking',
-  'payments',
-  'invoices',
-  'user_id',
-  'patient',
-  'group_total_invoice_amount',
-  'group_total_paid',
-  'group_total_balance',
-  'booking_location',
-])
-
+/** §9.4 — fixed 23 columns only (table + chooser). Never add other API keys. */
 const PREFERRED_COLUMN_ORDER = [
   'invoice_number',
   'patient_id',
   'patient_name',
-  'user_name',
+  'patient_phone_number',
   'booking_order_id',
-  'booking_venue',
   'booking_locality',
   'booking_location_type',
-  'booking_service',
   'booking_package',
   'period_start',
   'period_end',
@@ -69,12 +42,39 @@ const PREFERRED_COLUMN_ORDER = [
   'paid_date',
   'remaining_amount',
   'status',
-  'issued_date',
   'due_date',
   'created_at',
   'updated_at',
   'id',
 ]
+
+const ALLOWED_COLUMN_KEYS = new Set(PREFERRED_COLUMN_ORDER)
+
+const COLUMN_LABEL_OVERRIDES = {
+  invoice_number: 'Invoice Number',
+  patient_id: 'Patient Id',
+  patient_name: 'Patient Name',
+  patient_phone_number: 'Patient Mobile',
+  booking_order_id: 'Booking Order',
+  booking_locality: 'Locality',
+  booking_location_type: 'Location type',
+  booking_package: 'Package',
+  period_start: 'Period Start',
+  period_end: 'Period End',
+  subtotal: 'Subtotal',
+  discount_amount: 'Discount Amount',
+  premium_amount: 'Premium Amount',
+  tax_amount: 'Tax Amount',
+  total_amount: 'Total Amount',
+  paid_amount: 'Paid Amount',
+  paid_date: 'Paid Date',
+  remaining_amount: 'Remaining Amount',
+  status: 'Status',
+  due_date: 'Due Date',
+  created_at: 'Created At',
+  updated_at: 'Updated At',
+  id: 'Id',
+}
 
 const DATE_COLUMNS = new Set(['period_start', 'period_end', 'issued_date', 'due_date', 'created_at', 'updated_at'])
 const MONEY_COLUMNS = new Set([
@@ -88,14 +88,20 @@ const MONEY_COLUMNS = new Set([
 ])
 const LONG_TEXT_COLUMNS = new Set([
   'patient_name',
-  'user_name',
-  'booking_venue',
+  'patient_phone_number',
   'booking_locality',
-  'booking_service',
   'booking_package',
-  'booking_location',
   'paid_date',
 ])
+
+const digitsOnlyPhone = (value) => String(value ?? '').replace(/\D/g, '')
+
+/** §9.4 — strip non-digits; prefix 91 when missing. */
+const toWhatsAppDigits = (value) => {
+  const digits = digitsOnlyPhone(value)
+  if (!digits) return ''
+  return digits.startsWith('91') ? digits : `91${digits}`
+}
 
 const CELL_PAD = 'px-1.5 py-1 sm:px-2 sm:py-1.5'
 
@@ -255,7 +261,7 @@ const formatPaidDatesCell = (paidDates) => {
   return paidDates.map((date) => formatDateTime(date)).join('; ')
 }
 
-/** Flatten grouped GET /booking/invoices/ results into one table row per invoice. */
+/** Flatten grouped GET /api/billing/invoices/ results into one table row per invoice. */
 const flattenBookingInvoiceResults = (results) => {
   if (!Array.isArray(results)) return []
   const rows = []
@@ -270,6 +276,11 @@ const flattenBookingInvoiceResults = (results) => {
         patient_id: group.patient_id,
         patient: group.patient_id,
         patient_name: group.patient_name,
+        patient_phone_number:
+          invoice.patient_phone_number ??
+          group.patient_phone_number ??
+          group.patient_phone ??
+          null,
         group_total_invoice_amount: group.total_invoice_amount,
         group_total_paid: group.total_paid,
         group_total_balance: group.total_balance,
@@ -298,34 +309,33 @@ const formatColumnLabel = (key) =>
     .replace(/_/g, ' ')
     .replace(/\b\w/g, (c) => c.toUpperCase())
 
+/** Only preferred keys present on the payload (preferred order). */
 const collectKeysFromRecords = (records) => {
-  const keys = new Set()
+  const present = new Set()
   for (const row of records) {
     if (row && typeof row === 'object' && !Array.isArray(row)) {
       Object.keys(row).forEach((k) => {
-        if (!HIDDEN_COLUMN_KEYS.has(k)) keys.add(k)
+        if (ALLOWED_COLUMN_KEYS.has(k)) present.add(k)
       })
     }
   }
-  return [...keys]
+  return PREFERRED_COLUMN_ORDER.filter((k) => present.has(k))
 }
 
 const buildInitialColumnOrder = (discoveredKeys) => {
   const discovered = new Set(discoveredKeys)
-  const ordered = PREFERRED_COLUMN_ORDER.filter((k) => discovered.has(k))
-  const rest = discoveredKeys.filter((k) => !ordered.includes(k)).sort()
-  return [...ordered, ...rest]
+  return PREFERRED_COLUMN_ORDER.filter((k) => discovered.has(k))
 }
 
-/** Append newly discovered API keys; never drop columns seen on earlier pages. */
+/** Keep preferred order; add newly seen preferred keys; strip non-preferred. */
 const mergeColumnOrder = (prevOrder, discoveredKeys) => {
-  if (!discoveredKeys.length) return prevOrder
-  const next = prevOrder.length ? [...prevOrder] : []
-  const initial = buildInitialColumnOrder(discoveredKeys)
-  for (const k of initial) {
-    if (!next.includes(k)) next.push(k)
+  if (!discoveredKeys.length) return (prevOrder || []).filter((k) => ALLOWED_COLUMN_KEYS.has(k))
+  const discovered = new Set(discoveredKeys.filter((k) => ALLOWED_COLUMN_KEYS.has(k)))
+  const next = (prevOrder || []).filter((k) => ALLOWED_COLUMN_KEYS.has(k))
+  for (const k of PREFERRED_COLUMN_ORDER) {
+    if (discovered.has(k) && !next.includes(k)) next.push(k)
   }
-  return next.length ? next : initial
+  return next.length ? next : PREFERRED_COLUMN_ORDER.filter((k) => discovered.has(k))
 }
 
 const formatApiError = (err) => {
@@ -433,6 +443,30 @@ const formatStatusLabel = (status) => {
   return readValue(status)
 }
 
+/** Prefill WhatsApp for invoice row — no API. Returns null if phone invalid. */
+const buildInvoiceWhatsAppUrl = (invoice) => {
+  const digits = toWhatsAppDigits(invoice?.patient_phone_number)
+  if (!digits) return null
+
+  const name = String(invoice?.patient_name ?? '').trim() || 'there'
+  const invoiceNumber = String(invoice?.invoice_number ?? '').trim() || '—'
+  const lines = [`Hello ${name},`, `Your invoice *${invoiceNumber}* is ready.`]
+
+  const amountRaw = invoice?.total_amount
+  if (amountRaw != null && String(amountRaw).trim() !== '') {
+    const amountStr = formatAmountExact(amountRaw)
+    if (amountStr && amountStr !== '-') lines.push(`Amount: ${amountStr}`)
+  }
+
+  if (invoice?.status != null && String(invoice.status).trim() !== '') {
+    const statusLabel = formatStatusLabel(invoice.status)
+    if (statusLabel && statusLabel !== '-') lines.push(`Status: ${statusLabel}`)
+  }
+
+  lines.push('Please find the invoice PDF attached / saved from our care desk.')
+  return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`
+}
+
 const statusBadgeClass = (status) => {
   const u = String(status || '')
     .trim()
@@ -529,6 +563,39 @@ const renderTableCellContent = (invoice, colId, { onInvoiceNumberClick, generati
     )
   }
 
+  if (colId === 'patient_phone_number') {
+    const phone = readCellValue(invoice, colId)
+    const display = phone && phone !== '-' ? phone : '-'
+    const url = buildInvoiceWhatsAppUrl(invoice)
+    if (!url) {
+      return (
+        <span
+          className="block min-w-0 max-w-[9rem] truncate text-slate-700"
+          title={
+            display === '-'
+              ? 'Patient mobile number is missing or invalid for WhatsApp.'
+              : display
+          }
+        >
+          {display}
+        </span>
+      )
+    }
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          window.open(url, '_blank', 'noopener,noreferrer')
+        }}
+        className="block min-w-0 max-w-[9rem] truncate rounded-sm font-medium text-emerald-700 underline-offset-2 transition-colors hover:text-emerald-800 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+        title={`Send invoice on WhatsApp to ${display}`}
+        aria-label={`Send invoice on WhatsApp to ${display}`}
+      >
+        {display}
+      </button>
+    )
+  }
+
   const value = readCellValue(invoice, colId)
   if (shouldTruncateCell(colId, invoice)) {
     const tip = value && value !== '-' ? value : undefined
@@ -547,11 +614,12 @@ const syncColumnsFromRecords = (records, setColumnOrder, setColumnVisibility) =>
 
   setColumnOrder((prev) => mergeColumnOrder(prev, discovered))
   setColumnVisibility((prev) => {
-    const next = { ...prev }
+    const next = {}
+    for (const key of Object.keys(prev)) {
+      if (ALLOWED_COLUMN_KEYS.has(key)) next[key] = prev[key]
+    }
     for (const key of discovered) {
-      if (next[key] === undefined) {
-        next[key] = true
-      }
+      if (next[key] === undefined) next[key] = true
     }
     return next
   })
@@ -622,7 +690,7 @@ const Invoices = () => {
       const resolved = href
         ? resolveRequestUrl(href, baseUrl)
         : baseUrl
-          ? `${baseUrl}/booking/invoices/`
+          ? `${baseUrl}/api/billing/invoices/`
           : null
       if (!resolved) return null
       const size = resolveRequestPageSize(pageSize, totalCountRef.current)
@@ -846,7 +914,7 @@ const Invoices = () => {
       setGeneratingPdfInvoiceId(invoiceId)
       setError('')
       try {
-        const response = await axios.get(`${baseUrl}/booking/invoices/${invoiceId}/`, {
+        const response = await axios.get(`${baseUrl}/api/billing/invoices/${invoiceId}/`, {
           headers: { Authorization: `Bearer ${token}` },
         })
         const opened = openInvoiceDetailPdf(response.data)

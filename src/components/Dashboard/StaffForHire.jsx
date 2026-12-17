@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FiEdit2, FiPlus, FiSearch, FiTrash2, FiUserCheck, FiX } from 'react-icons/fi';
 import axios from 'axios';
 
-const STAFF_FOR_HIRE_LIST_PATH = '/accounts/staff-for-hire/?is_available=true';
-const STAFF_FOR_HIRE_CREATE_PATH = '/accounts/staff-for-hire/';
-const STAFF_FOR_HIRE_BULK_HIRE_PATH = '/accounts/staff-for-hire/bulk-hire/';
+const STAFF_FOR_HIRE_LIST_PATH = '/api/auth/staff-for-hire/?is_available=true';
+const STAFF_FOR_HIRE_CREATE_PATH = '/api/auth/staff-for-hire/';
+const STAFF_FOR_HIRE_BULK_HIRE_PATH = '/api/auth/staff-for-hire/bulk-hire/';
 
 const AVAILABLE_FOR_OPTIONS = ['Day Shift', 'Night Shift', 'Full Time', 'Part Time'];
 const LANGUAGE_SUGGESTIONS = ['English', 'Hindi', 'Kannada', 'Marathi', 'Tamil', 'Telugu'];
@@ -86,18 +86,7 @@ const normalizeStaffForHire = (item, index) => {
 };
 
 const staffForHireDetailPath = (listingId) =>
-  `/accounts/staff-for-hire/${encodeURIComponent(listingId)}/`;
-
-const formatApiError = (err, fallback) => {
-  const data = err?.response?.data;
-  const msg =
-    data?.detail ||
-    data?.message ||
-    (typeof data === 'string' ? data : null) ||
-    err?.message ||
-    fallback;
-  return typeof msg === 'string' ? msg : fallback;
-};
+  `/api/auth/staff-for-hire/${encodeURIComponent(listingId)}/`;
 
 const formatDisplayDate = (value) => {
   const raw = String(value ?? '').trim();
@@ -129,12 +118,8 @@ const formatCell = (value) => {
 
 const formatFailedHireItems = (failedItems) =>
   failedItems
-    .map((item) => {
-      const rawError = String(item?.error || item?.detail || item?.message || 'Unknown error');
-      const singleLineError = rawError.replace(/\s+/g, ' ').trim();
-      return `ID ${item?.id ?? '-'}: ${singleLineError}`;
-    })
-    .join(' | ');
+    .map((item) => `Could not hire staff ID ${item?.id ?? '—'}.`)
+    .join(' ');
 
 const StaffForHire = () => {
   const [rows, setRows] = useState([]);
@@ -223,12 +208,7 @@ const StaffForHire = () => {
           prev.filter((id) => normalized.some((row) => String(row.id) === String(id))),
         );
       } catch (err) {
-        const msg =
-          err?.response?.data?.detail ||
-          err?.response?.data?.message ||
-          err?.message ||
-          'Failed to load staff for hire.';
-        setError(msg);
+        setError('Could not load staff for hire. Please try again.');
         setRows([]);
       } finally {
         setIsLoading(false);
@@ -372,12 +352,7 @@ const StaffForHire = () => {
           setHireNotice(null);
           return;
         }
-        const msg =
-          err?.response?.data?.detail
-          || err?.response?.data?.message
-          || err?.message
-          || 'Failed to hire staff.';
-        setError(msg);
+        setError('Could not hire staff. Please try again.');
         setHireNotice(null);
       } finally {
         setIsHiring(false);
@@ -395,10 +370,9 @@ const StaffForHire = () => {
     hireByIds([id]);
   };
 
-  const handleClearFailedHireModal = async () => {
+  const handleClearFailedHireModal = () => {
     setIsFailedHireModalOpen(false);
     setFailedHireMessage('');
-    await fetchStaffForHire(lastListUrlRef.current, activeSearch);
   };
 
   const openCreateModal = () => {
@@ -467,7 +441,8 @@ const StaffForHire = () => {
       : [];
     const language = Array.isArray(createForm.language) ? createForm.language.filter(Boolean) : [];
     const skill = Array.isArray(createForm.skill) ? createForm.skill.filter(Boolean) : [];
-    const priceNum = Number(createForm.price);
+    const priceRaw = String(createForm.price ?? '').trim();
+    const priceNum = Number(priceRaw);
 
     if (!staffName) return { error: 'Staff name is required.' };
     if (!vendorName) return { error: 'Vendor name is required.' };
@@ -477,7 +452,9 @@ const StaffForHire = () => {
     if (!availableFor.length) return { error: 'Select at least one availability option.' };
     if (!language.length) return { error: 'Add at least one language.' };
     if (!skill.length) return { error: 'Add at least one skill.' };
-    if (!Number.isFinite(priceNum) || priceNum < 0) return { error: 'Enter a valid price.' };
+    if (!priceRaw || !Number.isFinite(priceNum) || priceNum < 0) {
+      return { error: 'Enter a valid price.' };
+    }
 
     return {
       payload: {
@@ -542,11 +519,8 @@ const StaffForHire = () => {
       setCreateSkillInput('');
       setCreateLanguageInput('');
       await fetchStaffForHire(isEdit ? lastListUrlRef.current : null, activeSearch);
-    } catch (err) {
-      console.error(`Error ${isEdit ? 'updating' : 'creating'} staff for hire:`, err);
-      setCreateError(
-        formatApiError(err, isEdit ? 'Could not update staff for hire.' : 'Could not create staff for hire.')
-      );
+    } catch {
+      setCreateError(isEdit ? 'Could not update staff for hire.' : 'Could not create staff for hire.');
     } finally {
       setIsCreating(false);
     }
@@ -586,9 +560,8 @@ const StaffForHire = () => {
       setHireNotice(`Deleted staff for hire: ${deleteTarget.name || deleteTarget.id}.`);
       setDeleteTarget(null);
       await fetchStaffForHire(lastListUrlRef.current, activeSearch);
-    } catch (err) {
-      console.error('Error deleting staff for hire:', err);
-      setDeleteError(formatApiError(err, 'Could not delete staff for hire.'));
+    } catch {
+      setDeleteError('Could not delete staff for hire.');
     } finally {
       setIsDeleting(false);
     }

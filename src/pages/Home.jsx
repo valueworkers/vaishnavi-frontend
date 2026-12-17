@@ -264,7 +264,7 @@ const Home = () => {
 
   const loadFaqSections = useCallback(async () => {
     const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '')
-    const apiUrl = `${baseUrl}/faq/faq/`
+    const apiUrl = `${baseUrl}/api/content/faq/`
     setIsLoadingFaq(true)
     setFaqError('')
     try {
@@ -293,6 +293,17 @@ const Home = () => {
     if (hasRequestedFaqRef.current) return
     hasRequestedFaqRef.current = true
     loadFaqSections()
+  }, [loadFaqSections])
+
+  useEffect(() => {
+    const onFaqContentUpdated = () => {
+      homeFaqRuntimeCache = null
+      homeFaqRequestedInRuntime = false
+      hasRequestedFaqRef.current = false
+      loadFaqSections()
+    }
+    window.addEventListener('faq-content-updated', onFaqContentUpdated)
+    return () => window.removeEventListener('faq-content-updated', onFaqContentUpdated)
   }, [loadFaqSections])
 
   useEffect(() => {
@@ -780,8 +791,9 @@ const Home = () => {
             </div>
             <div className="flex flex-col gap-3">
               <button
+                type="button"
                 onClick={handleStartJourneyClick}
-                className="w-full text-center px-6 py-3 rounded-full bg-teal-600 text-white font-semibold shadow-lg shadow-teal-200 hover:-translate-y-0.5 transition-transform"
+                className="w-full min-h-11 rounded-full bg-teal-600 px-6 py-3 text-center text-sm font-semibold text-white shadow-lg shadow-teal-200 transition-transform hover:-translate-y-0.5 hover:bg-teal-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2 active:scale-[0.98]"
               >
                 Start Your Journey
               </button>

@@ -291,7 +291,7 @@ const BookingAvailabilityCalendar = ({
     setIsLoading(true);
     setError('');
     try {
-      const response = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/booking/availability/`, {
+      const response = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/api/billing/availability/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
         params: {
           patient_id: patientId,

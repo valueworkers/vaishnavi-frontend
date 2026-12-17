@@ -15,13 +15,36 @@ import {
   FiChevronLeft,
   FiChevronRight,
   FiImage,
+  FiColumns,
+  FiDownload,
+  FiMoreVertical,
 } from 'react-icons/fi';
+import * as XLSX from 'xlsx';
 import AlertModal from '../AlertModal';
 import { compressFileForUpload } from '../../utils/compressUploadFiles';
 
 const SERVICE_TYPE_OPTIONS = ['OPD', 'IN_HOUSE', 'CLIENT_SIDE'];
 
 const ITEMS_PER_PAGE = 10; // Matches API page size
+
+const SERVICE_COLUMNS = [
+  { id: 'photo', label: 'Photo', locked: true },
+  { id: 'name', label: 'Name', locked: true },
+  { id: 'locality_type', label: 'Locality type' },
+  { id: 'venues', label: 'Venues' },
+  { id: 'location', label: 'Location' },
+  { id: 'contact', label: 'Contact' },
+  { id: 'website', label: 'Website' },
+  { id: 'tags', label: 'Tags' },
+  { id: 'active', label: 'Active' },
+  { id: 'actions', label: 'Actions', locked: true },
+];
+
+const SERVICE_COL_VIS_KEY = 'serviceDashboard_columnVisibility';
+const SERVICE_COL_ORDER_KEY = 'serviceDashboard_columnOrder';
+
+const DEFAULT_SERVICE_COL_VIS = Object.fromEntries(SERVICE_COLUMNS.map((c) => [c.id, true]));
+const DEFAULT_SERVICE_COL_ORDER = SERVICE_COLUMNS.map((c) => c.id);
 
 const parseServiceIsActive = (value) => {
   if (value === true || value === 'true' || value === 1 || value === '1') return true;
@@ -34,6 +57,34 @@ const serviceLocation = (sp) => {
   if (place) return place;
   const parts = [sp?.address, sp?.city].filter(Boolean).map((s) => String(s).trim());
   return parts.length ? parts.join(', ') : '—';
+};
+
+const serviceLocalityType = (sp) => {
+  const raw = sp?.service_type || sp?.locality_type || sp?.location_type || '';
+  return String(raw || '—').replace(/_/g, ' ');
+};
+
+const serviceVenueIds = (sp) => {
+  const raw = sp?.venue ?? sp?.venues ?? [];
+  if (!Array.isArray(raw)) return raw != null && raw !== '' ? [raw] : [];
+  return raw
+    .map((v) => (typeof v === 'object' ? v.id ?? v.pk : v))
+    .filter((id) => id != null && id !== '');
+};
+
+const serviceVenueLabels = (sp, venueLookup) => {
+  const ids = serviceVenueIds(sp);
+  if (!ids.length) {
+    if (Array.isArray(sp?.venues) && sp.venues.some((v) => typeof v === 'object' && v?.name)) {
+      return sp.venues.map((v) => v.name).filter(Boolean).join(', ') || '—';
+    }
+    return '—';
+  }
+  return (
+    ids
+      .map((id) => venueLookup.get(String(id)) || `Venue ${id}`)
+      .join(', ') || '—'
+  );
 };
 
 const serviceTags = (sp) => {
@@ -345,6 +396,107 @@ const ServiceDashboard = () => {
   }, []);
   const closeAlert = useCallback(() => setAlertState(prev => ({ ...prev, open: false })), []);
 
+  const [showColumnChooser, setShowColumnChooser] = useState(false);
+  const [draggedColumn, setDraggedColumn] = useState(null);
+  const [columnVisibility, setColumnVisibility] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SERVICE_COL_VIS_KEY);
+      if (saved) return { ...DEFAULT_SERVICE_COL_VIS, ...JSON.parse(saved) };
+    } catch {
+      /* ignore */
+    }
+    return { ...DEFAULT_SERVICE_COL_VIS };
+  });
+  const [columnOrder, setColumnOrder] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SERVICE_COL_ORDER_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length) {
+          const missing = DEFAULT_SERVICE_COL_ORDER.filter((id) => !parsed.includes(id));
+          return [...parsed.filter((id) => DEFAULT_SERVICE_COL_ORDER.includes(id)), ...missing];
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return [...DEFAULT_SERVICE_COL_ORDER];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SERVICE_COL_VIS_KEY, JSON.stringify(columnVisibility));
+    } catch {
+      /* ignore */
+    }
+  }, [columnVisibility]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SERVICE_COL_ORDER_KEY, JSON.stringify(columnOrder));
+    } catch {
+      /* ignore */
+    }
+  }, [columnOrder]);
+
+  const visibleColumns = useMemo(
+    () =>
+      columnOrder
+        .filter((id) => columnVisibility[id] !== false)
+        .map((id) => SERVICE_COLUMNS.find((c) => c.id === id))
+        .filter(Boolean),
+    [columnOrder, columnVisibility]
+  );
+
+  const venueLookup = useMemo(() => {
+    const map = new Map();
+    (locations || []).forEach((v) => {
+      if (v?.id != null) map.set(String(v.id), v.name || `Venue ${v.id}`);
+    });
+    return map;
+  }, [locations]);
+
+  const handleHeaderDragStart = (e, index) => {
+    setDraggedColumn(index);
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleHeaderDragOver = (e, index) => {
+    e.preventDefault();
+    if (draggedColumn == null || draggedColumn === index) return;
+    const visibleIds = visibleColumns.map((c) => c.id);
+    const draggedId = visibleIds[draggedColumn];
+    const targetId = visibleIds[index];
+    if (!draggedId || !targetId) return;
+    const next = [...columnOrder];
+    const from = next.indexOf(draggedId);
+    const to = next.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    next.splice(from, 1);
+    next.splice(to, 0, draggedId);
+    setColumnOrder(next);
+    setDraggedColumn(index);
+  };
+
+  const handleHeaderDragEnd = () => setDraggedColumn(null);
+
+  const exportServicesExcel = () => {
+    const rows = adminServices.map((sp) => ({
+      Name: sp.name || '',
+      'Locality type': serviceLocalityType(sp),
+      Venues: serviceVenueLabels(sp, venueLookup),
+      Location: serviceLocation(sp),
+      Contact: sp.contact || '',
+      Website: sp.website || '',
+      Tags: serviceTags(sp).join(', '),
+      Active: parseServiceIsActive(sp.is_active) ? 'Yes' : 'No',
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Services');
+    XLSX.writeFile(wb, `services-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+
   // Use ref and AbortController to prevent double API calls (React StrictMode in development)
   const abortControllerRef = useRef(null);
   const isFetchingRef = useRef(false);
@@ -382,7 +534,7 @@ const ServiceDashboard = () => {
       setServicesError('');
 
       try {
-        const url = `${import.meta.env.VITE_BASEURL_CARE}/management/services/?page_size=${ITEMS_PER_PAGE}`;
+        const url = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?page_size=${ITEMS_PER_PAGE}`;
         if (signal.aborted) return;
         const response = await axios.get(url, {
           headers: { Authorization: `Bearer ${accessToken}` },
@@ -445,7 +597,7 @@ const ServiceDashboard = () => {
     setLoadingMessage(pageUrl ? 'Loading page...' : 'Loading services...');
     setServicesError('');
 
-    const url = pageUrl || `${import.meta.env.VITE_BASEURL_CARE}/management/services/?page_size=${ITEMS_PER_PAGE}`;
+    const url = pageUrl || `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?page_size=${ITEMS_PER_PAGE}`;
     try {
       const response = await axios.get(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -506,7 +658,7 @@ const ServiceDashboard = () => {
       setIsLoadingLocations(true);
       try {
         const allResults = [];
-        let url = `${import.meta.env.VITE_BASEURL_CARE}/management/venues/`;
+        let url = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`;
         while (url) {
           const response = await axios.get(url, {
             headers: { Authorization: `Bearer ${accessToken}` },
@@ -703,7 +855,7 @@ const ServiceDashboard = () => {
 
       // Make API POST request
       const response = await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/services/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/`,
         formDataToSend,
         {
           headers: {
@@ -753,7 +905,7 @@ const ServiceDashboard = () => {
     try {
       // Fetch the specific service details from API
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/services/${service.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/${service.id}/`,
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -916,7 +1068,7 @@ const ServiceDashboard = () => {
 
       // Make API PUT request
       const response = await axios.put(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/services/${editingService.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/${editingService.id}/`,
         formDataToSend,
         {
           headers: {
@@ -965,15 +1117,13 @@ const ServiceDashboard = () => {
     );
 
     try {
-      const formDataToSend = new FormData();
-      formDataToSend.append('is_active', nextActive ? 'true' : 'false');
-
       await axios.patch(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/services/${serviceId}/`,
-        formDataToSend,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/${serviceId}/`,
+        { is_active: nextActive },
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
           },
         }
       );
@@ -1009,7 +1159,7 @@ const ServiceDashboard = () => {
 
     try {
       await axios.delete(
-        `${import.meta.env.VITE_BASEURL_CARE}/management/services/${serviceId}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/${serviceId}/`,
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -1050,36 +1200,69 @@ const ServiceDashboard = () => {
       )}
       
       <div className="max-w-7xl mx-auto">
-        {/* Add Service Button - Similar to VenuesDashboard */}
-        <div className="mb-3 flex justify-end gap-2">
+        <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
           <button
-            onClick={() => setShowAddModal(true)}
-            className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-sm font-semibold shadow flex items-center gap-2"
+            type="button"
+            onClick={() => setShowColumnChooser(true)}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <FiPlus className="w-4 h-4" />
+            <FiColumns className="h-4 w-4" aria-hidden />
+            Column Chooser
+          </button>
+          <button
+            type="button"
+            onClick={exportServicesExcel}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 text-sm font-semibold text-white hover:bg-emerald-800"
+          >
+            <FiDownload className="h-3.5 w-3.5" aria-hidden />
+            Export Excel
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowAddModal(true)}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-green-600 px-4 text-sm font-semibold text-white shadow hover:bg-green-700"
+          >
+            <FiPlus className="h-4 w-4" aria-hidden />
             Add Service
           </button>
         </div>
 
-        {/* Services List - Always Shown */}
         <div className="flex flex-col gap-2">
           {isLoadingServices ? (
             <div className="bg-white rounded-lg p-8 text-center text-gray-600">Loading services...</div>
           ) : servicesError ? (
-            <div className="bg-white rounded-lg p-8 text-center text-red-600">{servicesError}</div>
+            <div className="rounded-lg border border-rose-200 bg-rose-50 p-8 text-center text-rose-700">
+              {servicesError}
+            </div>
           ) : adminServices.length > 0 ? (
-              <div className="bg-white rounded-lg shadow-sm ring-1 ring-gray-200 overflow-x-auto">
-                <table className="w-full min-w-[720px] text-xs text-left border-collapse">
+              <div className="min-w-0 max-w-full overflow-x-auto rounded-lg bg-white shadow-sm ring-1 ring-gray-200">
+                <table className="w-full min-w-[920px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="bg-gray-50 border-b border-gray-200 text-[11px] font-semibold text-gray-700 uppercase tracking-wide">
-                      <th className="px-3 py-2.5 w-[5.5rem]">Photo</th>
-                      <th className="px-3 py-2.5 min-w-[120px]">Name</th>
-                      <th className="px-3 py-2.5 min-w-[140px]">Location</th>
-                      <th className="px-3 py-2.5 min-w-[100px]">Contact</th>
-                      <th className="px-3 py-2.5 w-20">Website</th>
-                      <th className="px-3 py-2.5 min-w-[140px]">Tags</th>
-                      <th className="px-3 py-2.5 w-20 text-center">Active</th>
-                      <th className="px-3 py-2.5 w-20 text-right">Actions</th>
+                    <tr className="border-b border-gray-200 bg-gray-50 text-[11px] font-semibold uppercase tracking-wide text-gray-700">
+                      {visibleColumns.map((col, index) => (
+                        <th
+                          key={col.id}
+                          draggable
+                          onDragStart={(e) => handleHeaderDragStart(e, index)}
+                          onDragOver={(e) => handleHeaderDragOver(e, index)}
+                          onDragEnd={handleHeaderDragEnd}
+                          className={`cursor-grab select-none px-3 py-2.5 active:cursor-grabbing ${
+                            col.id === 'actions' || col.id === 'active' ? 'text-center' : ''
+                          } ${col.id === 'actions' ? 'text-right' : ''} ${
+                            draggedColumn === index ? 'bg-indigo-50 opacity-70' : ''
+                          }`}
+                          title="Drag to reorder"
+                        >
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              col.id === 'actions' || col.id === 'active' ? 'justify-center' : ''
+                            } ${col.id === 'actions' ? 'w-full justify-end' : ''}`}
+                          >
+                            <FiMoreVertical className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden />
+                            <span>{col.label}</span>
+                          </span>
+                        </th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
@@ -1088,111 +1271,137 @@ const ServiceDashboard = () => {
                       const isActive = parseServiceIsActive(sp.is_active);
                       const isToggling = togglingActiveId === sp.id;
                       const photoUrls = servicePhotoUrls(sp);
-                      return (
-                        <tr key={sp.id} className="hover:bg-gray-50/80 transition-colors">
-                          <td className="px-3 py-2 align-middle">
-                            <ServicePhotoCarousel
-                              urls={photoUrls}
-                              name={sp.name || 'Service'}
-                              onOpen={(startIndex) =>
-                                setPhotoLightbox({
-                                  urls: photoUrls,
-                                  name: sp.name || 'Service',
-                                  startIndex,
-                                })
-                              }
+                      const cellMap = {
+                        photo: (
+                          <ServicePhotoCarousel
+                            urls={photoUrls}
+                            name={sp.name || 'Service'}
+                            onOpen={(startIndex) =>
+                              setPhotoLightbox({
+                                urls: photoUrls,
+                                name: sp.name || 'Service',
+                                startIndex,
+                              })
+                            }
+                          />
+                        ),
+                        name: (
+                          <span className="line-clamp-2 font-semibold text-gray-900">{sp.name}</span>
+                        ),
+                        locality_type: (
+                          <span className="uppercase tracking-wide text-gray-700">
+                            {serviceLocalityType(sp)}
+                          </span>
+                        ),
+                        venues: (
+                          <span className="line-clamp-2 text-gray-700" title={serviceVenueLabels(sp, venueLookup)}>
+                            {serviceVenueLabels(sp, venueLookup)}
+                          </span>
+                        ),
+                        location: (
+                          <div className="flex max-w-[200px] items-start gap-1">
+                            <FiMapPin className="mt-0.5 h-3 w-3 shrink-0 text-gray-500" aria-hidden />
+                            <span className="line-clamp-2">{serviceLocation(sp)}</span>
+                          </div>
+                        ),
+                        contact: (
+                          <div className="flex items-center gap-1">
+                            <FiPhone className="h-3 w-3 shrink-0 text-gray-500" aria-hidden />
+                            <span>{sp.contact || 'N/A'}</span>
+                          </div>
+                        ),
+                        website:
+                          sp.website && String(sp.website).trim() !== '' ? (
+                            <a
+                              href={sp.website}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:text-blue-800"
+                              title={sp.website}
+                            >
+                              <FiGlobe className="h-3 w-3 shrink-0" aria-hidden />
+                              Link
+                            </a>
+                          ) : (
+                            <span className="text-gray-400">—</span>
+                          ),
+                        tags: (
+                          <div className="flex items-start gap-1">
+                            <FiBriefcase className="mt-0.5 h-3 w-3 shrink-0 text-gray-500" aria-hidden />
+                            <div className="flex flex-wrap gap-0.5">
+                              {tags.length > 0 ? (
+                                tags.slice(0, 3).map((s, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="rounded-full bg-gray-50 px-1 py-0.5 text-[9px] text-gray-700 ring-1 ring-gray-200"
+                                  >
+                                    {s}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="text-[10px] italic text-gray-400">No tags</span>
+                              )}
+                            </div>
+                          </div>
+                        ),
+                        active: (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={isActive}
+                            aria-label={`${isActive ? 'Deactivate' : 'Activate'} ${sp.name}`}
+                            disabled={isToggling || isDeletingService}
+                            onClick={() => handleToggleServiceActive(sp)}
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                              isActive ? 'bg-green-500' : 'bg-gray-300'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                                isActive ? 'translate-x-5' : 'translate-x-0.5'
+                              }`}
                             />
-                          </td>
-                          <td className="px-3 py-2 align-middle">
-                            <span className="font-semibold text-gray-900 line-clamp-2">{sp.name}</span>
-                          </td>
-                          <td className="px-3 py-2 align-middle text-gray-700">
-                            <div className="flex items-start gap-1 max-w-[200px]">
-                              <FiMapPin className="text-gray-500 w-3 h-3 shrink-0 mt-0.5" />
-                              <span className="line-clamp-2">{serviceLocation(sp)}</span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-middle text-gray-700">
-                            <div className="flex items-center gap-1">
-                              <FiPhone className="text-gray-500 w-3 h-3 shrink-0" />
-                              <span>{sp.contact || 'N/A'}</span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-middle">
-                            {sp.website && String(sp.website).trim() !== '' ? (
-                              <a
-                                href={sp.website}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-0.5 text-blue-600 hover:text-blue-800 font-medium"
-                                title={sp.website}
-                              >
-                                <FiGlobe className="w-3 h-3 shrink-0" />
-                                Link
-                              </a>
-                            ) : (
-                              <span className="text-gray-400">—</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 align-middle">
-                            <div className="flex items-start gap-1">
-                              <FiBriefcase className="text-gray-500 w-3 h-3 shrink-0 mt-0.5" />
-                              <div className="flex flex-wrap gap-0.5">
-                                {tags.length > 0 ? (
-                                  tags.slice(0, 3).map((s, idx) => (
-                                    <span
-                                      key={idx}
-                                      className="px-1 py-0.5 rounded-full text-[9px] ring-1 bg-gray-50 text-gray-700 ring-gray-200"
-                                    >
-                                      {s}
-                                    </span>
-                                  ))
-                                ) : (
-                                  <span className="text-gray-400 italic text-[10px]">No tags</span>
-                                )}
-                              </div>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-middle text-center">
+                          </button>
+                        ),
+                        actions: (
+                          <div className="inline-flex justify-end gap-1">
                             <button
                               type="button"
-                              role="switch"
-                              aria-checked={isActive}
-                              aria-label={`${isActive ? 'Deactivate' : 'Activate'} ${sp.name}`}
-                              disabled={isToggling || isDeletingService}
-                              onClick={() => handleToggleServiceActive(sp)}
-                              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                                isActive ? 'bg-green-500' : 'bg-gray-300'
-                              }`}
+                              onClick={() => handleEditService(sp)}
+                              className="rounded p-1 text-gray-600 transition-colors hover:bg-blue-50 hover:text-blue-600"
+                              title="Edit Service"
+                              aria-label={`Edit ${sp.name}`}
                             >
-                              <span
-                                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                                  isActive ? 'translate-x-5' : 'translate-x-0.5'
-                                }`}
-                              />
+                              <FiEdit2 className="h-3.5 w-3.5" />
                             </button>
-                          </td>
-                          <td className="px-3 py-2 align-middle text-right">
-                            <div className="inline-flex gap-1 justify-end">
-                              <button
-                                type="button"
-                                onClick={() => handleEditService(sp)}
-                                className="p-1 text-gray-600 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors"
-                                title="Edit Service"
-                              >
-                                <FiEdit2 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteService(sp.id)}
-                                disabled={isDeletingService}
-                                className={`p-1 text-gray-600 hover:text-red-600 hover:bg-red-50 rounded transition-colors ${isDeletingService ? 'opacity-50 cursor-not-allowed' : ''}`}
-                                title={isDeletingService ? 'Deleting...' : 'Delete Service'}
-                              >
-                                <FiTrash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteService(sp.id)}
+                              disabled={isDeletingService}
+                              className={`rounded p-1 text-gray-600 transition-colors hover:bg-red-50 hover:text-red-600 ${
+                                isDeletingService ? 'cursor-not-allowed opacity-50' : ''
+                              }`}
+                              title={isDeletingService ? 'Deleting...' : 'Delete Service'}
+                              aria-label={`Delete ${sp.name}`}
+                            >
+                              <FiTrash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ),
+                      };
+
+                      return (
+                        <tr key={sp.id} className="transition-colors hover:bg-gray-50/80">
+                          {visibleColumns.map((col) => (
+                            <td
+                              key={col.id}
+                              className={`px-3 py-2 align-middle ${
+                                col.id === 'active' ? 'text-center' : ''
+                              } ${col.id === 'actions' ? 'text-right' : ''}`}
+                            >
+                              {cellMap[col.id]}
+                            </td>
+                          ))}
                         </tr>
                       );
                     })}
@@ -1200,7 +1409,7 @@ const ServiceDashboard = () => {
                 </table>
               </div>
             ) : (
-              <div className="bg-white rounded-lg p-8 text-center text-gray-600">No services found.</div>
+              <div className="rounded-lg bg-white p-8 text-center text-gray-600">No services found.</div>
             )}
         </div>
         {adminServices.length > 0 && (
@@ -1964,6 +2173,77 @@ const ServiceDashboard = () => {
         )}
     </div>
   </div>
+  {showColumnChooser ? (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 p-4 backdrop-blur-sm">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="service-column-chooser-title"
+        className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-lg bg-white shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
+          <h2 id="service-column-chooser-title" className="text-base font-semibold text-slate-900">
+            Column Chooser
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowColumnChooser(false)}
+            className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100"
+            aria-label="Close"
+          >
+            <FiX className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-2">
+          <p className="px-2 py-1 text-[11px] text-slate-500">
+            Toggle columns. Drag table headers to reorder.
+          </p>
+          {SERVICE_COLUMNS.map((col) => (
+            <label
+              key={col.id}
+              className="flex items-center gap-3 rounded-md px-2 py-2 text-sm text-slate-800 hover:bg-slate-50"
+            >
+              <input
+                type="checkbox"
+                checked={columnVisibility[col.id] !== false}
+                disabled={col.locked}
+                onChange={() =>
+                  setColumnVisibility((prev) => ({
+                    ...prev,
+                    [col.id]: prev[col.id] === false,
+                  }))
+                }
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>
+                {col.label}
+                {col.locked ? <span className="ml-1 text-[10px] text-slate-400">(required)</span> : null}
+              </span>
+            </label>
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3">
+          <button
+            type="button"
+            onClick={() => {
+              setColumnVisibility({ ...DEFAULT_SERVICE_COL_VIS });
+              setColumnOrder([...DEFAULT_SERVICE_COL_ORDER]);
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowColumnChooser(false)}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null}
   {photoLightbox?.urls?.length ? (
     <ServicePhotoLightbox
       urls={photoLightbox.urls}

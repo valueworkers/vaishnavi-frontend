@@ -1,40 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { FiChevronLeft, FiChevronRight, FiSearch, FiGrid, FiList } from 'react-icons/fi';
-
-const YEAR = new Date().getFullYear();
-
-const isLeapYear = (year) => {
-  // Gregorian leap year rules
-  if (year % 400 === 0) return true;
-  if (year % 100 === 0) return false;
-  return year % 4 === 0;
-};
-
-const daysInMonthByIndex = (monthIndex) => {
-  // monthIndex is 0-based for MONTHS above
-  const febDays = isLeapYear(YEAR) ? 29 : 28;
-  switch (monthIndex) {
-    case 0: // Jan
-      return 31;
-    case 1: // Feb
-      return febDays;
-    case 2: // Mar
-      return 31;
-    case 3: // Apr
-      return 30;
-    case 4: // May
-      return 31;
-    case 5: // Jun
-      return 30;
-    default:
-      return 31;
-  }
-};
+import { FiChevronDown, FiChevronLeft, FiChevronRight, FiGrid, FiList, FiSearch } from 'react-icons/fi';
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
-/** API /analysis/attendance/ nests days under keys like "Jan-2026" */
+/** API /api/analytics/attendance/ nests days under keys like "Jan-2026" */
 const attendanceApiMonthKey = (am) => {
   if (!am) return '';
   const d = new Date(am.year, am.month, 1);
@@ -48,9 +18,64 @@ const toNum = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 
-/** Minimum table scroll area height (header + 6 body rows). */
 const TABLE_SCROLL_VISIBLE_ROWS = 6;
 const TABLE_SCROLL_MIN_HEIGHT_PX = 40 + TABLE_SCROLL_VISIBLE_ROWS * 38;
+
+const LS_COLUMN_ORDER = 'attendanceMaster_columnOrder';
+const LS_COLUMN_VISIBILITY = 'attendanceMaster_columnVisibility';
+
+const SELECTABLE_COLUMNS = [
+  { key: 'empId', label: 'Emp ID' },
+  { key: 'name', label: 'Name' },
+  { key: 'mobile', label: 'Mobile' },
+  { key: 'baseSalary', label: 'Base Salary' },
+  { key: 'daysPresent', label: 'Days Present' },
+  { key: 'daysAbsent', label: 'Days Absent' },
+  { key: 'sal', label: 'Salary' },
+  { key: 'paid', label: 'Paid' },
+  { key: 'staffStatus', label: 'Current status' },
+  { key: 'balance', label: 'Balance' },
+];
+
+const DEFAULT_COLUMN_ORDER = SELECTABLE_COLUMNS.map((c) => c.key);
+const DEFAULT_VISIBILITY = Object.fromEntries(SELECTABLE_COLUMNS.map((c) => [c.key, true]));
+
+const SORTABLE_KEYS = new Set(['name', 'staffStatus']);
+
+const loadColumnOrder = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS_COLUMN_ORDER) || 'null');
+    if (Array.isArray(saved) && saved.length) {
+      const known = saved.filter((id) => DEFAULT_COLUMN_ORDER.includes(id));
+      const missing = DEFAULT_COLUMN_ORDER.filter((id) => !known.includes(id));
+      return [...known, ...missing];
+    }
+  } catch {
+    /* ignore */
+  }
+  return [...DEFAULT_COLUMN_ORDER];
+};
+
+const loadColumnVisibility = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS_COLUMN_VISIBILITY) || 'null');
+    if (saved && typeof saved === 'object') return { ...DEFAULT_VISIBILITY, ...saved };
+  } catch {
+    /* ignore */
+  }
+  return { ...DEFAULT_VISIBILITY };
+};
+
+const reorderList = (list, fromId, toId) => {
+  if (!fromId || !toId || fromId === toId) return list;
+  const next = [...list];
+  const from = next.indexOf(fromId);
+  const to = next.indexOf(toId);
+  if (from < 0 || to < 0) return list;
+  next.splice(from, 1);
+  next.splice(to, 0, fromId);
+  return next;
+};
 
 const AttendanceMaster = () => {
   const [now, setNow] = useState(() => new Date());
@@ -61,7 +86,6 @@ const AttendanceMaster = () => {
   const [view, setView] = useState('table');
   const [rows, setRows] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
-  /** API meta: employee count, summary totals, salary pagination (drives Prev/Next with attendance on same page) */
   const [apiMeta, setApiMeta] = useState({
     count: 0,
     summary: null,
@@ -77,15 +101,42 @@ const AttendanceMaster = () => {
   const [showColumnChooser, setShowColumnChooser] = useState(false);
   const columnChooserRef = useRef(null);
 
+  const [columnOrder, setColumnOrder] = useState(loadColumnOrder);
+  const [visibleCols, setVisibleCols] = useState(loadColumnVisibility);
+  const [dragColId, setDragColId] = useState(null);
+  const [chooserDragId, setChooserDragId] = useState(null);
+
+  const [sortBy, setSortBy] = useState('');
+  const [sortDir, setSortDir] = useState('');
+  const [nameFilter, setNameFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [openHeaderMenu, setOpenHeaderMenu] = useState(null);
+  const [nameFilterDraft, setNameFilterDraft] = useState('');
+  const headerMenuRef = useRef(null);
+
   useEffect(() => {
     const nextMidnight = new Date(now);
     nextMidnight.setHours(24, 0, 0, 0);
     const msUntilNextDay = nextMidnight.getTime() - now.getTime();
-    const timer = setTimeout(() => {
-      setNow(new Date());
-    }, Math.max(1000, msUntilNextDay));
+    const timer = setTimeout(() => setNow(new Date()), Math.max(1000, msUntilNextDay));
     return () => clearTimeout(timer);
   }, [now]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_COLUMN_ORDER, JSON.stringify(columnOrder));
+    } catch {
+      /* ignore */
+    }
+  }, [columnOrder]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_COLUMN_VISIBILITY, JSON.stringify(visibleCols));
+    } catch {
+      /* ignore */
+    }
+  }, [visibleCols]);
 
   const monthOptions = useMemo(() => {
     return Array.from({ length: 8 }, (_, idx) => {
@@ -112,25 +163,18 @@ const AttendanceMaster = () => {
     const len = activeMonth?.days || 31;
     return Array.from({ length: len }, (_, i) => i + 1);
   }, [activeMonth]);
+
   const effectivePageSize = useMemo(() => {
     if (!isAllPageSize) return pageSize;
     return Math.max(1, Number(apiMeta.count) || pageSize);
   }, [isAllPageSize, apiMeta.count, pageSize]);
-  const selectableColumns = [
-    { key: 'empId', label: 'Emp ID' },
-    { key: 'name', label: 'Name' },
-    { key: 'mobile', label: 'Mobile' },
-    { key: 'baseSalary', label: 'Base Salary' },
-    { key: 'daysPresent', label: 'Days Present' },
-    { key: 'daysAbsent', label: 'Days Absent' },
-    { key: 'sal', label: 'Salary' },
-    { key: 'paid', label: 'Paid' },
-    { key: 'staffStatus', label: 'Staff status' },
-    { key: 'balance', label: 'Balance' },
-  ];
-  const [visibleCols, setVisibleCols] = useState(() =>
-    Object.fromEntries(selectableColumns.map((c) => [c.key, true]))
+
+  const orderedVisibleCols = useMemo(
+    () => columnOrder.filter((key) => visibleCols[key] !== false),
+    [columnOrder, visibleCols]
   );
+
+  const hasActiveSortFilters = Boolean(sortBy || nameFilter || statusFilter);
 
   const getBalanceLabel = (row) => {
     const ex = toNum(row.excess_balance);
@@ -141,10 +185,6 @@ const AttendanceMaster = () => {
 
   const staffStatusLabel = (row) => (row.staffActive ? 'Active' : 'Terminated');
 
-  /**
-   * Raw day value -> any API mark (uppercased) or null (missing / placeholder).
-   * Examples: P, A, HD, PL, WO, H, etc.
-   */
   const getDayMark = (row, dayNum) => {
     const raw = row.dailyAttendance || {};
     const key = pad2(dayNum);
@@ -164,6 +204,18 @@ const AttendanceMaster = () => {
       (p) => p.start_date === month.startDate && p.end_date === month.endDate
     );
     return match || periods[0] || null;
+  };
+
+  const buildSharedQuery = () => {
+    const parts = [];
+    if (searchTerm) parts.push(`search=${encodeURIComponent(searchTerm)}`);
+    if (sortBy) {
+      parts.push(`sort_by=${encodeURIComponent(sortBy)}`);
+      if (sortDir) parts.push(`sort_dir=${encodeURIComponent(sortDir)}`);
+    }
+    if (nameFilter) parts.push(`first_name__icontains=${encodeURIComponent(nameFilter)}`);
+    if (statusFilter) parts.push(`status=${encodeURIComponent(statusFilter)}`);
+    return parts.length ? `&${parts.join('&')}` : '';
   };
 
   useEffect(() => {
@@ -186,16 +238,15 @@ const AttendanceMaster = () => {
       try {
         const ym = `${activeMonth.year}-${pad2(activeMonth.month + 1)}`;
         const pagingParams = `&page=${page}&page_size=${effectivePageSize}`;
-        const searchParams = searchTerm ? `&search=${encodeURIComponent(searchTerm)}` : '';
-        const salaryUrl = `${import.meta.env.VITE_BASEURL_CARE}/analysis/salary/?start_date__gte=${activeMonth.startDate}&end_date__lte=${activeMonth.endDate}${pagingParams}${searchParams}`;
-        const attendanceUrl = `${import.meta.env.VITE_BASEURL_CARE}/analysis/attendance/?start_month=${ym}&end_month=${ym}${pagingParams}${searchParams}`;
+        const shared = buildSharedQuery();
+        const salaryUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/analytics/salary/?start_date__gte=${activeMonth.startDate}&end_date__lte=${activeMonth.endDate}${pagingParams}${shared}`;
+        const attendanceUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/analytics/attendance/?start_month=${ym}&end_month=${ym}${pagingParams}${shared}`;
 
         const [salaryRes, attendanceRes] = await Promise.all([
           axios.get(salaryUrl, { headers: { Authorization: `Bearer ${accessToken}` } }),
-          axios.get(attendanceUrl, { headers: { Authorization: `Bearer ${accessToken}` } }).catch((err) => {
-            console.error('Error fetching daily attendance:', err);
-            return { data: { results: [] } };
-          }),
+          axios.get(attendanceUrl, { headers: { Authorization: `Bearer ${accessToken}` } }).catch(() => ({
+            data: { results: [] },
+          })),
         ]);
 
         const resultList = Array.isArray(salaryRes.data?.results) ? salaryRes.data.results : [];
@@ -234,7 +285,6 @@ const AttendanceMaster = () => {
           const middle = emp.middle_name || '';
           const last = emp.last_name || '';
           const fullName = [first, middle, last].filter(Boolean).join(' ').trim();
-          // Employee-level status: true = active, false = terminated (do not use period.payment_status in UI)
           const staffActive = typeof emp.status === 'boolean' ? emp.status : true;
           const staffId = emp.id != null ? Number(emp.id) : null;
           const dailyAttendance =
@@ -274,18 +324,29 @@ const AttendanceMaster = () => {
       }
     };
     fetchSalary();
-  }, [activeMonth, page, pageSize, searchTerm, effectivePageSize]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- buildSharedQuery derived from listed deps
+  }, [
+    activeMonth,
+    page,
+    pageSize,
+    searchTerm,
+    effectivePageSize,
+    sortBy,
+    sortDir,
+    nameFilter,
+    statusFilter,
+  ]);
 
   const filtered = useMemo(() => {
     return rows.filter((r) => {
-      const fok = filter === 'all' ? true : filter === 'absent' ? r.absent > 0 : r.absent === 0;
-      return fok;
+      if (filter === 'absent') return r.absent > 0;
+      if (filter === 'full') return r.absent === 0;
+      return true;
     });
   }, [rows, filter]);
 
   const applySearch = () => {
-    const trimmed = searchInput.trim();
-    setSearchTerm(trimmed);
+    setSearchTerm(searchInput.trim());
     setPage(1);
     setSelectedRowsById({});
   };
@@ -297,8 +358,17 @@ const AttendanceMaster = () => {
     setSelectedRowsById({});
   };
 
+  const clearSortFilters = () => {
+    setSortBy('');
+    setSortDir('');
+    setNameFilter('');
+    setStatusFilter('');
+    setNameFilterDraft('');
+    setOpenHeaderMenu(null);
+    setPage(1);
+  };
+
   useEffect(() => {
-    // Keep selected row data fresh as pages are revisited/refetched.
     setSelectedRowsById((prev) => {
       let changed = false;
       const next = { ...prev };
@@ -312,14 +382,21 @@ const AttendanceMaster = () => {
     });
   }, [rows]);
 
-  const selectedCount = useMemo(
-    () => Object.keys(selectedRowsById).length,
-    [selectedRowsById]
-  );
-  const selectedExportRows = useMemo(
-    () => Object.values(selectedRowsById),
-    [selectedRowsById]
-  );
+  useEffect(() => {
+    const onMouseDown = (event) => {
+      if (showColumnChooser && columnChooserRef.current && !columnChooserRef.current.contains(event.target)) {
+        setShowColumnChooser(false);
+      }
+      if (openHeaderMenu && headerMenuRef.current && !headerMenuRef.current.contains(event.target)) {
+        setOpenHeaderMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [showColumnChooser, openHeaderMenu]);
+
+  const selectedCount = useMemo(() => Object.keys(selectedRowsById).length, [selectedRowsById]);
+  const selectedExportRows = useMemo(() => Object.values(selectedRowsById), [selectedRowsById]);
   const exportRows = selectedCount > 0 ? selectedExportRows : filtered;
   const allPageSelected =
     filtered.length > 0 && filtered.every((r) => Boolean(selectedRowsById[r.id]));
@@ -339,13 +416,9 @@ const AttendanceMaster = () => {
     setSelectedRowsById((prev) => {
       const next = { ...prev };
       if (allPageSelected) {
-        for (const r of filtered) {
-          delete next[r.id];
-        }
+        for (const r of filtered) delete next[r.id];
       } else {
-        for (const r of filtered) {
-          next[r.id] = r;
-        }
+        for (const r of filtered) next[r.id] = r;
       }
       return next;
     });
@@ -355,16 +428,19 @@ const AttendanceMaster = () => {
     setVisibleCols((prev) => ({ ...prev, [colKey]: !prev[colKey] }));
   };
 
-  useEffect(() => {
-    const onMouseDown = (event) => {
-      if (!showColumnChooser) return;
-      if (columnChooserRef.current && !columnChooserRef.current.contains(event.target)) {
-        setShowColumnChooser(false);
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [showColumnChooser]);
+  const applySort = (apiField, dir) => {
+    setSortBy(apiField);
+    setSortDir(dir);
+    setPage(1);
+    setOpenHeaderMenu(null);
+  };
+
+  const clearSortOnly = () => {
+    setSortBy('');
+    setSortDir('');
+    setPage(1);
+    setOpenHeaderMenu(null);
+  };
 
   const stats = useMemo(() => {
     const totals = apiMeta.summary?.totals;
@@ -373,19 +449,14 @@ const AttendanceMaster = () => {
     if (totals) {
       const totalSalary = toNum(totals.total_salary);
       const totalAmountPaid = toNum(totals.total_amount_paid);
-      const paidTillDate = totalAmountPaid;
-      const yetToBePaid = Math.max(0, totalSalary - totalAmountPaid);
-      const payroll = totalSalary;
-      const rate = att?.total_attendance_pct != null ? toNum(att.total_attendance_pct) : 0;
-      const totalEmp = filtered.length;
       return {
-        totalEmp,
+        totalEmp: filtered.length,
         p: att?.total_days_present ?? 0,
         a: 0,
-        payroll,
-        rate,
-        paidTillDate,
-        yetToBePaid,
+        payroll: totalSalary,
+        rate: att?.total_attendance_pct != null ? toNum(att.total_attendance_pct) : 0,
+        paidTillDate: totalAmountPaid,
+        yetToBePaid: Math.max(0, totalSalary - totalAmountPaid),
       };
     }
 
@@ -402,32 +473,15 @@ const AttendanceMaster = () => {
     return { totalEmp, p, a, payroll, rate, paidTillDate, yetToBePaid };
   }, [filtered, apiMeta]);
 
+  const exportBaseHeaders = SELECTABLE_COLUMNS.map((c) => c.label);
+
   const exportMonthPdf = () => {
-    const headerCols = [
-      'Emp ID',
-      'Name',
-      'Mobile',
-      'Base Salary',
-      'Days Present',
-      'Days Absent',
-      'Salary',
-      'Paid',
-      'Staff status',
-      'Balance',
-    ];
     const dayHeaders = dayCols.map((d) => `${d}`);
     const rowsHtml = exportRows
       .map((r) => {
-        const salAmount = r.sal;
-        const paidAmount = r.paid;
-        const balanceLabel = getBalanceLabel(r);
         const dayCells = dayCols
-          .map((d) => {
-            const mark = formatDayCell(getDayMark(r, d));
-            return `<td>${mark}</td>`;
-          })
+          .map((d) => `<td>${formatDayCell(getDayMark(r, d))}</td>`)
           .join('');
-
         return `
           <tr>
             <td>${r.empId}</td>
@@ -436,10 +490,10 @@ const AttendanceMaster = () => {
             <td>${toINR(r.base_sal)}</td>
             <td>${r.present}</td>
             <td>${r.absent}</td>
-            <td>${toINR(salAmount)}</td>
-            <td>${toINR(paidAmount)}</td>
+            <td>${toINR(r.sal)}</td>
+            <td>${toINR(r.paid)}</td>
             <td>${staffStatusLabel(r)}</td>
-            <td>${balanceLabel}</td>
+            <td>${getBalanceLabel(r)}</td>
             ${dayCells}
           </tr>
         `;
@@ -455,7 +509,6 @@ const AttendanceMaster = () => {
           <style>
             body { font-family: Arial, sans-serif; padding: 16px; color: #111827; }
             h1 { margin: 0 0 8px; font-size: 18px; }
-            p { margin: 0 0 12px; color: #4b5563; font-size: 12px; }
             table { width: 100%; border-collapse: collapse; font-size: 11px; }
             th, td { border: 1px solid #d1d5db; padding: 6px; text-align: left; }
             th { background: #f3f4f6; }
@@ -465,7 +518,7 @@ const AttendanceMaster = () => {
           <h1>Attendance Report - ${monthName}</h1>
           <table>
             <thead>
-              <tr>${headerCols.concat(dayHeaders).map((h) => `<th>${h}</th>`).join('')}</tr>
+              <tr>${exportBaseHeaders.concat(dayHeaders).map((h) => `<th>${h}</th>`).join('')}</tr>
             </thead>
             <tbody>${rowsHtml}</tbody>
           </table>
@@ -478,27 +531,12 @@ const AttendanceMaster = () => {
     printWindow.document.write(printHtml);
     printWindow.document.close();
     printWindow.focus();
-    setTimeout(() => {
-      printWindow.print();
-    }, 200);
+    setTimeout(() => printWindow.print(), 200);
   };
 
   const exportMonthExcel = () => {
-    const baseHeaders = [
-      'Emp ID',
-      'Name',
-      'Mobile',
-      'Base Salary',
-      'Days Present',
-      'Days Absent',
-      'Salary',
-      'Paid',
-      'Staff status',
-      'Balance',
-    ];
     const dayHeaders = dayCols.map((d) => `${d}`);
-    const headers = [...baseHeaders, ...dayHeaders];
-
+    const headers = [...exportBaseHeaders, ...dayHeaders];
     const escapeCsv = (value) => {
       const str = String(value ?? '');
       if (str.includes(',') || str.includes('"') || str.includes('\n')) {
@@ -506,48 +544,265 @@ const AttendanceMaster = () => {
       }
       return str;
     };
-
-    const csvRows = exportRows.map((r) => {
-      const salAmount = r.sal;
-      const paidAmount = r.paid;
-      const balanceLabel = getBalanceLabel(r);
-
-      const dayValues = dayCols.map((d) => formatDayCell(getDayMark(r, d)));
-      return [
-        r.empId,
-        r.name,
-        r.mobile,
-        toINR(r.base_sal),
-        r.present,
-        r.absent,
-        toINR(salAmount),
-        toINR(paidAmount),
-        staffStatusLabel(r),
-        balanceLabel,
-        ...dayValues,
-      ];
-    });
-
-    const csvContent = [headers, ...csvRows]
-      .map((row) => row.map(escapeCsv).join(','))
-      .join('\n');
-
+    const csvRows = exportRows.map((r) => [
+      r.empId,
+      r.name,
+      r.mobile,
+      toINR(r.base_sal),
+      r.present,
+      r.absent,
+      toINR(r.sal),
+      toINR(r.paid),
+      staffStatusLabel(r),
+      getBalanceLabel(r),
+      ...dayCols.map((d) => formatDayCell(getDayMark(r, d))),
+    ]);
+    const csvContent = [headers, ...csvRows].map((row) => row.map(escapeCsv).join(',')).join('\n');
     const blob = new Blob([`\uFEFF${csvContent}`], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `attendance_${monthName.toLowerCase()}_2025.csv`;
+    link.download = `attendance_${monthName.replace(/\s+/g, '_').toLowerCase()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
 
+  const renderCell = (colKey, r) => {
+    switch (colKey) {
+      case 'empId':
+        return <td key={colKey} className="px-2 py-1 text-gray-700">{r.empId}</td>;
+      case 'name':
+        return <td key={colKey} className="px-2 py-1 text-gray-900">{r.name}</td>;
+      case 'mobile':
+        return <td key={colKey} className="px-2 py-1 text-gray-600">{r.mobile}</td>;
+      case 'baseSalary':
+        return (
+          <td key={colKey} className="px-2 py-1 font-medium text-cyan-600">
+            {toINR(r.base_sal)}
+          </td>
+        );
+      case 'daysPresent':
+        return (
+          <td key={colKey} className="px-2 py-1 font-medium text-emerald-600">
+            {r.present}
+          </td>
+        );
+      case 'daysAbsent':
+        return (
+          <td key={colKey} className="px-2 py-1 font-medium text-red-600">
+            {r.absent}
+          </td>
+        );
+      case 'sal':
+        return (
+          <td key={colKey} className="px-2 py-1 text-indigo-700">
+            {toINR(r.sal)}
+          </td>
+        );
+      case 'paid':
+        return (
+          <td key={colKey} className="px-2 py-1 text-emerald-600">
+            {toINR(r.paid)}
+          </td>
+        );
+      case 'staffStatus':
+        return (
+          <td key={colKey} className="px-2 py-1 text-gray-700">
+            {staffStatusLabel(r)}
+          </td>
+        );
+      case 'balance':
+        return (
+          <td key={colKey} className="px-2 py-1 text-red-600">
+            {getBalanceLabel(r)}
+          </td>
+        );
+      default:
+        return null;
+    }
+  };
+
+  const sortIndicator = (apiField) => {
+    if (sortBy !== apiField) return null;
+    return <span className="ml-0.5 text-indigo-600">{sortDir === 'desc' ? '↓' : '↑'}</span>;
+  };
+
+  const filterDot = (active) =>
+    active ? <span className="ml-0.5 text-indigo-600" aria-hidden>●</span> : null;
+
+  const renderHeader = (colKey) => {
+    const meta = SELECTABLE_COLUMNS.find((c) => c.key === colKey);
+    if (!meta) return null;
+    const sortable = SORTABLE_KEYS.has(colKey);
+    const apiField = colKey === 'name' ? 'first_name' : colKey === 'staffStatus' ? 'status' : '';
+    const filtered =
+      (colKey === 'name' && Boolean(nameFilter)) || (colKey === 'staffStatus' && Boolean(statusFilter));
+
+    const dragProps = {
+      draggable: true,
+      onDragStart: (e) => {
+        setDragColId(colKey);
+        e.dataTransfer.effectAllowed = 'move';
+        try {
+          e.dataTransfer.setData('text/plain', colKey);
+        } catch {
+          /* ignore */
+        }
+      },
+      onDragEnd: () => setDragColId(null),
+      onDragOver: (e) => {
+        if (!dragColId || dragColId === colKey) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+      },
+      onDrop: (e) => {
+        e.preventDefault();
+        const src = dragColId;
+        setDragColId(null);
+        if (!src || src === colKey) return;
+        setColumnOrder((prev) => reorderList(prev, src, colKey));
+      },
+    };
+
+    return (
+      <th
+        key={colKey}
+        {...dragProps}
+        className={`px-2 py-1.5 text-left ${dragColId === colKey ? 'bg-indigo-50' : ''}`}
+        title="Drag header (⋮) to reorder"
+      >
+        <span className="inline-flex items-center gap-0.5 select-none">
+          <span className="cursor-grab text-slate-400 active:cursor-grabbing" aria-hidden>
+            ⋮
+          </span>
+          {sortable ? (
+            <span className="relative inline-flex items-center" ref={openHeaderMenu === colKey ? headerMenuRef : null}>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenHeaderMenu((cur) => (cur === colKey ? null : colKey));
+                  if (colKey === 'name') setNameFilterDraft(nameFilter);
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-0.5 rounded px-0.5 py-0.5 text-left hover:bg-indigo-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                <span>{meta.label}</span>
+                {sortIndicator(apiField)}
+                {filterDot(filtered)}
+                <FiChevronDown className="h-3 w-3 text-slate-400" aria-hidden />
+              </button>
+              {openHeaderMenu === colKey && (
+                <div className="absolute left-0 top-full z-50 mt-1 w-48 rounded border border-gray-200 bg-white p-2 shadow-lg">
+                  <button
+                    type="button"
+                    className="block w-full rounded px-2 py-1 text-left text-xs text-gray-700 hover:bg-gray-50"
+                    onClick={() => applySort(apiField, 'asc')}
+                  >
+                    Sort ascending
+                  </button>
+                  <button
+                    type="button"
+                    className="block w-full rounded px-2 py-1 text-left text-xs text-gray-700 hover:bg-gray-50"
+                    onClick={() => applySort(apiField, 'desc')}
+                  >
+                    Sort descending
+                  </button>
+                  <button
+                    type="button"
+                    className="block w-full rounded px-2 py-1 text-left text-xs text-gray-700 hover:bg-gray-50"
+                    onClick={clearSortOnly}
+                  >
+                    Clear sort
+                  </button>
+                  <div className="my-1 border-t border-gray-100" />
+                  {colKey === 'name' ? (
+                    <div className="space-y-1.5">
+                      <label className="block text-[10px] font-medium text-gray-500">Filter name</label>
+                      <input
+                        value={nameFilterDraft}
+                        onChange={(e) => setNameFilterDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            setNameFilter(nameFilterDraft.trim());
+                            setPage(1);
+                            setOpenHeaderMenu(null);
+                          }
+                        }}
+                        className="w-full rounded border border-gray-300 px-1.5 py-1 text-xs focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        placeholder="Contains…"
+                      />
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          className="rounded bg-indigo-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-indigo-700"
+                          onClick={() => {
+                            setNameFilter(nameFilterDraft.trim());
+                            setPage(1);
+                            setOpenHeaderMenu(null);
+                          }}
+                        >
+                          Apply
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded border border-gray-300 px-2 py-1 text-[10px] text-gray-700 hover:bg-gray-50"
+                          onClick={() => {
+                            setNameFilterDraft('');
+                            setNameFilter('');
+                            setPage(1);
+                            setOpenHeaderMenu(null);
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-medium text-gray-500">Status</label>
+                      {[
+                        { value: '', label: 'All' },
+                        { value: 'active', label: 'Active' },
+                        { value: 'inactive', label: 'Terminated' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.value || 'all'}
+                          type="button"
+                          className={`block w-full rounded px-2 py-1 text-left text-xs hover:bg-gray-50 ${
+                            statusFilter === opt.value
+                              ? 'bg-indigo-50 font-semibold text-indigo-800'
+                              : 'text-gray-700'
+                          }`}
+                          onClick={() => {
+                            setStatusFilter(opt.value);
+                            setPage(1);
+                            setOpenHeaderMenu(null);
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </span>
+          ) : (
+            <span>{meta.label}</span>
+          )}
+        </span>
+      </th>
+    );
+  };
+
   return (
     <div className="flex max-h-[calc(100vh-6rem)] min-h-[380px] flex-col overflow-hidden rounded-lg bg-white text-gray-800 leading-tight">
       <div className="shrink-0 border-b border-gray-200 bg-white px-2 py-1.5">
         <div className="flex items-center gap-3">
-             <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex items-center gap-1">
             <button
               type="button"
               onClick={() => {
@@ -560,7 +815,7 @@ const AttendanceMaster = () => {
               <FiChevronLeft />
             </button>
             <div className="flex gap-1">
-                {monthOptions.map((m, idx) => (
+              {monthOptions.map((m, idx) => (
                 <button
                   key={m.key}
                   type="button"
@@ -593,7 +848,7 @@ const AttendanceMaster = () => {
         </div>
       </div>
 
-      <div className="shrink-0 border-b border-gray-200 bg-white p-1 shadow-sm z-10">
+      <div className="z-10 shrink-0 border-b border-gray-200 bg-white p-1 shadow-sm">
         <div className="mb-1 text-[15px] font-bold text-indigo-700">{monthName}</div>
 
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded border border-indigo-100 bg-indigo-50 px-2 py-1.5">
@@ -601,8 +856,7 @@ const AttendanceMaster = () => {
             const cur = apiMeta.current_page ?? page;
             const total = Math.max(1, apiMeta.total_pages ?? 1);
             const prevDisabled =
-              isLoading ||
-              (apiMeta.previous != null ? !apiMeta.previous : cur <= 1);
+              isLoading || (apiMeta.previous != null ? !apiMeta.previous : cur <= 1);
             const nextDisabled =
               isLoading || (apiMeta.next != null ? !apiMeta.next : cur >= total);
             return (
@@ -742,6 +996,15 @@ const AttendanceMaster = () => {
           >
             <FiGrid className="mr-1 inline" /> Cards
           </button>
+          {hasActiveSortFilters ? (
+            <button
+              type="button"
+              onClick={clearSortFilters}
+              className="rounded border border-blue-300 bg-blue-50 px-3 py-2 text-xs text-blue-700 hover:bg-blue-100"
+            >
+              Clear sort/filters
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={exportMonthPdf}
@@ -780,20 +1043,47 @@ const AttendanceMaster = () => {
               onClick={() => setShowColumnChooser((v) => !v)}
               className="rounded border border-gray-300 bg-white px-3 py-2 text-xs text-gray-700 hover:bg-gray-50"
             >
-              Column Chooser
+              Columns
             </button>
             {showColumnChooser && (
-              <div className="absolute right-0 z-20 mt-1 w-44 rounded border border-gray-200 bg-white p-2 shadow">
-                {selectableColumns.map((col) => (
-                  <label key={col.key} className="flex items-center gap-2 py-1 text-xs text-gray-700">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(visibleCols[col.key])}
-                      onChange={() => toggleColumn(col.key)}
-                    />
-                    {col.label}
-                  </label>
-                ))}
+              <div className="absolute right-0 z-20 mt-1 w-52 rounded border border-gray-200 bg-white p-2 shadow">
+                <p className="mb-1 text-[10px] text-gray-400">Drag rows or table headers to reorder</p>
+                {columnOrder.map((colKey) => {
+                  const col = SELECTABLE_COLUMNS.find((c) => c.key === colKey);
+                  if (!col) return null;
+                  return (
+                    <label
+                      key={colKey}
+                      draggable
+                      onDragStart={() => setChooserDragId(colKey)}
+                      onDragEnd={() => setChooserDragId(null)}
+                      onDragOver={(e) => {
+                        if (!chooserDragId || chooserDragId === colKey) return;
+                        e.preventDefault();
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const src = chooserDragId;
+                        setChooserDragId(null);
+                        if (!src || src === colKey) return;
+                        setColumnOrder((prev) => reorderList(prev, src, colKey));
+                      }}
+                      className={`flex cursor-grab items-center gap-2 py-1 text-xs text-gray-700 active:cursor-grabbing ${
+                        chooserDragId === colKey ? 'bg-indigo-50' : ''
+                      }`}
+                    >
+                      <span className="text-slate-300" aria-hidden>
+                        ⋮
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={visibleCols[colKey] !== false}
+                        onChange={() => toggleColumn(colKey)}
+                      />
+                      {col.label}
+                    </label>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -810,7 +1100,7 @@ const AttendanceMaster = () => {
           </div>
         ) : view === 'table' ? (
           <div
-            className="min-h-0 flex-1 overflow-y-auto overflow-x-auto rounded border border-gray-200"
+            className="min-h-0 flex-1 overflow-x-auto overflow-y-auto rounded border border-gray-200"
             style={{ minHeight: `${TABLE_SCROLL_MIN_HEIGHT_PX}px` }}
           >
             <table className="w-full text-xs">
@@ -824,30 +1114,17 @@ const AttendanceMaster = () => {
                       aria-label="Select all rows on this page"
                     />
                   </th>
-                  {visibleCols.empId && <th className="px-2 py-1.5 text-left">Emp ID</th>}
-                  {visibleCols.name && <th className="px-2 py-1.5 text-left">Name</th>}
-                  {visibleCols.mobile && <th className="px-2 py-1.5 text-left">Mobile</th>}
-                  {visibleCols.baseSalary && <th className="px-2 py-1.5 text-left">Base Salary</th>}
-                  {visibleCols.daysPresent && <th className="px-2 py-1.5 text-left">Days Present</th>}
-                  {visibleCols.daysAbsent && <th className="px-2 py-1.5 text-left">Days Absent</th>}
-                  {visibleCols.sal && <th className="px-2 py-1.5 text-left">Salary</th>}
-                  {visibleCols.paid && <th className="px-2 py-1.5 text-left">Paid</th>}
-                  {visibleCols.staffStatus && <th className="px-2 py-1.5 text-left">Current status</th>}
-                  {visibleCols.balance && <th className="px-2 py-1.5 text-left">Balance</th>}
+                  {orderedVisibleCols.map((colKey) => renderHeader(colKey))}
                   {dayCols.map((d) => (
-                    <th key={d} className="px-1 py-1.5 text-center text-[10px]">{d}</th>
+                    <th key={d} className="px-1 py-1.5 text-center text-[10px]">
+                      {d}
+                    </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((r) => (
                   <tr key={r.id} className="border-b border-gray-100 hover:bg-gray-50">
-                    {(() => {
-                      const salAmount = r.sal;
-                      const paidAmount = r.paid;
-                      const balanceLabel = getBalanceLabel(r);
-                      return (
-                        <>
                     <td className="px-2 py-1 text-center">
                       <input
                         type="checkbox"
@@ -856,22 +1133,13 @@ const AttendanceMaster = () => {
                         aria-label={`Select ${r.name}`}
                       />
                     </td>
-                    {visibleCols.empId && <td className="px-2 py-1 text-gray-700">{r.empId}</td>}
-                    {visibleCols.name && <td className="px-2 py-1 text-gray-900">{r.name}</td>}
-                    {visibleCols.mobile && <td className="px-2 py-1 text-gray-600">{r.mobile}</td>}
-                    {visibleCols.baseSalary && <td className="px-2 py-1 text-cyan-600 font-medium">{toINR(r.base_sal)}</td>}
-                    {visibleCols.daysPresent && <td className="px-2 py-1 text-emerald-600 font-medium">{r.present}</td>}
-                    {visibleCols.daysAbsent && <td className="px-2 py-1 text-red-600 font-medium">{r.absent}</td>}
-                    {visibleCols.sal && <td className="px-2 py-1 text-indigo-700">{toINR(salAmount)}</td>}
-                    {visibleCols.paid && <td className="px-2 py-1 text-emerald-600">{toINR(paidAmount)}</td>}
-                    {visibleCols.staffStatus && <td className="px-2 py-1 text-gray-700">{staffStatusLabel(r)}</td>}
-                    {visibleCols.balance && <td className="px-2 py-1 text-red-600">{balanceLabel}</td>}
+                    {orderedVisibleCols.map((colKey) => renderCell(colKey, r))}
                     {dayCols.map((d) => {
                       const v = getDayMark(r, d);
                       return (
                         <td
                           key={`${r.id}-${d}`}
-                          className={`px-1 py-1 text-center font-medium whitespace-nowrap ${
+                          className={`whitespace-nowrap px-1 py-1 text-center font-medium ${
                             v === 'P'
                               ? 'text-emerald-600'
                               : v === 'A'
@@ -887,9 +1155,6 @@ const AttendanceMaster = () => {
                         </td>
                       );
                     })}
-                        </>
-                      );
-                    })()}
                   </tr>
                 ))}
               </tbody>
@@ -897,51 +1162,51 @@ const AttendanceMaster = () => {
           </div>
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {filtered.map((r) => (
-              <div key={r.empId} className="rounded border border-gray-200 bg-white p-3">
-                <div className="mb-1">
-                  <label className="inline-flex items-center gap-1 text-xs text-gray-700">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selectedRowsById[r.id])}
-                      onChange={() => toggleRowSelection(r)}
-                    />
-                    Select
-                  </label>
-                </div>
-                <div className="mb-1 text-sm font-semibold text-gray-900">{r.name}</div>
-                <div className="mb-2 text-xs text-gray-500">{r.mobile}</div>
-                <div className="mb-2 text-xs text-cyan-600 font-medium">Base: {toINR(r.base_sal)}</div>
-                <div className="mb-2 text-xs text-gray-700">Staff status: {staffStatusLabel(r)}</div>
-                <div className="mb-1 text-xs text-emerald-600">Days Present: {r.present}</div>
-                <div className="mb-2 text-xs text-red-600">Days Absent: {r.absent}</div>
-                <div className="mb-2 text-xs text-emerald-600">Net: {toINR(r.paid)}</div>
-                <div className="flex flex-wrap gap-0.5">
-                  {dayCols.map((d) => {
-                    const v = getDayMark(r, d);
-                    const bg =
-                      v === 'P'
-                        ? 'bg-emerald-500'
-                        : v === 'A'
-                          ? 'bg-red-500'
-                          : v === 'HD'
-                            ? 'bg-amber-500'
-                            : v === 'PL'
-                              ? 'bg-blue-500'
-                              : 'bg-gray-200';
-                    return (
-                      <span
-                        key={`${r.empId}-${d}`}
-                        title={`Day ${d}: ${formatDayCell(v)}`}
-                        className={`inline-block h-3 w-1.5 rounded-sm ${bg}`}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {filtered.map((r) => (
+                <div key={r.empId} className="rounded border border-gray-200 bg-white p-3">
+                  <div className="mb-1">
+                    <label className="inline-flex items-center gap-1 text-xs text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedRowsById[r.id])}
+                        onChange={() => toggleRowSelection(r)}
                       />
-                    );
-                  })}
+                      Select
+                    </label>
+                  </div>
+                  <div className="mb-1 text-sm font-semibold text-gray-900">{r.name}</div>
+                  <div className="mb-2 text-xs text-gray-500">{r.mobile}</div>
+                  <div className="mb-2 text-xs font-medium text-cyan-600">Base: {toINR(r.base_sal)}</div>
+                  <div className="mb-2 text-xs text-gray-700">Current status: {staffStatusLabel(r)}</div>
+                  <div className="mb-1 text-xs text-emerald-600">Days Present: {r.present}</div>
+                  <div className="mb-2 text-xs text-red-600">Days Absent: {r.absent}</div>
+                  <div className="mb-2 text-xs text-emerald-600">Net: {toINR(r.paid)}</div>
+                  <div className="flex flex-wrap gap-0.5">
+                    {dayCols.map((d) => {
+                      const v = getDayMark(r, d);
+                      const bg =
+                        v === 'P'
+                          ? 'bg-emerald-500'
+                          : v === 'A'
+                            ? 'bg-red-500'
+                            : v === 'HD'
+                              ? 'bg-amber-500'
+                              : v === 'PL'
+                                ? 'bg-blue-500'
+                                : 'bg-gray-200';
+                      return (
+                        <span
+                          key={`${r.empId}-${d}`}
+                          title={`Day ${d}: ${formatDayCell(v)}`}
+                          className={`inline-block h-3 w-1.5 rounded-sm ${bg}`}
+                        />
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

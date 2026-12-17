@@ -18,6 +18,7 @@ import {
   FiX,
   FiMoreVertical,
   FiPlus,
+  FiClock,
 } from 'react-icons/fi';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
@@ -37,6 +38,27 @@ const formatBookingLocationType = (value) => {
   if (raw === 'CLIENT_SIDE') return 'Client Side';
   if (raw === 'OPD') return 'OPD';
   return raw.replace(/_/g, ' ');
+};
+
+/** API uses `issue_date` (legacy sometimes `issued_date`). */
+const resolveInvoiceIssueDate = (invoice) =>
+  invoice?.issue_date || invoice?.issued_date || invoice?.invoice_date || null;
+
+/** Prefer invoice.booking_type, then booking.booking_type / location_type / payment.booking_type. */
+const resolveInvoiceBookingType = (invoice, fallback = '') => {
+  if (!invoice && !fallback) return '';
+  const fromPayments = Array.isArray(invoice?.payments)
+    ? invoice.payments.map((p) => p?.booking_type).find(Boolean)
+    : '';
+  return (
+    invoice?.booking_type ||
+    invoice?.booking?.booking_type ||
+    invoice?.booking?.location_type ||
+    invoice?.location_type ||
+    fromPayments ||
+    fallback ||
+    ''
+  );
 };
 
 /** Prefer booking.locality; if null/empty use booking.address. */
@@ -268,7 +290,9 @@ const getInvoicePaymentExportCell = (transaction, invoice, columnId) => {
     case 'package':
       return invoice?.booking?.package || '—';
     case 'locationType':
-      return formatBookingLocationType(invoice?.booking?.location_type);
+      return formatBookingLocationType(
+        resolveInvoiceBookingType(invoice, transaction?.bookingType)
+      );
     case 'venue':
       return invoice?.booking?.venue || '—';
     case 'locality':
@@ -366,7 +390,7 @@ const CustomerPayment = () => {
   });
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
 
-  // Adjust discount/premium modal (loads invoice via GET /booking/invoices/:id/)
+  // Adjust discount/premium modal (loads invoice via GET /api/billing/invoices/:id/)
   const [adjustModalOpen, setAdjustModalOpen] = useState(false);
   const [adjustInvoice, setAdjustInvoice] = useState(null);
   const [adjustTransaction, setAdjustTransaction] = useState(null);
@@ -609,7 +633,7 @@ const CustomerPayment = () => {
         apiUrl = withOrdering(withPageSize(url, pageSizeRef.current), listOrderingRef.current);
       } else {
         // Build URL with query parameters
-        const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/invoices/`;
+        const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/billing/invoices/`;
         const params = [];
         
         // Add search query if provided
@@ -617,11 +641,16 @@ const CustomerPayment = () => {
           params.push(`search=${encodeURIComponent(searchQuery.trim())}`);
         }
         
-        // Add month filter: selectedMonth is "YYYY-MM", API expects period_start__month=1..12 (1=Jan, 12=Dec)
+        // Month filter "YYYY-MM" → year + month (same shape as Invoices §9.4/§9.5)
         if (monthFilter && monthFilter.length >= 7) {
-          const monthNum = parseInt(monthFilter.split('-')[1], 10);
+          const [yearStr, monthStr] = monthFilter.split('-');
+          const yearNum = parseInt(yearStr, 10);
+          const monthNum = parseInt(monthStr, 10);
+          if (Number.isFinite(yearNum) && yearNum > 0) {
+            params.push(`year=${yearNum}`);
+          }
           if (monthNum >= 1 && monthNum <= 12) {
-            params.push(`period_start__month=${monthNum}`);
+            params.push(`month=${monthNum}`);
           }
         }
         
@@ -665,7 +694,7 @@ const CustomerPayment = () => {
 
       // API shape (updated):
       // results[] = { user_id, user_name, patient_id, patient_name, patient_registration_date, patient_phone, total_invoice_amount, total_paid, total_balance, invoices[] }
-      // invoices[] = { id, invoice_number, issued_date, total_amount, paid_amount, remaining_amount, status, payments[], booking: { service, package, locality, ... } }
+      // invoices[] = { id, invoice_number, issue_date, booking_type, total_amount, paid_amount, remaining_amount, status, payments[], booking: { service, package, booking_type, ... } }
       // payments[] = { id, amount, method, paid_date, reference, is_verified, created_at }
       const resultsData = response.data?.results || [];
       
@@ -705,12 +734,13 @@ const CustomerPayment = () => {
         const paymentDetails = invoice.payments || invoice.payment_details || [];
         const lastPayment = paymentDetails.length > 0 ? paymentDetails[paymentDetails.length - 1] : null;
         
+        const issueDate = resolveInvoiceIssueDate(invoice)
         return {
           id: `invoice_${invoice.invoice_number}_${index}`,
           invoiceId: invoice.invoice_number, // Use invoice_number as ID since we don't have invoice.id
           invoiceNumber: invoice.invoice_number,
-          invoiceDate: invoice.issued_date,
-          timestamp: invoice.issued_date,
+          invoiceDate: issueDate,
+          timestamp: issueDate,
           patientId: invoice.patient_id,
           patientName: invoice.patient_name || `Patient #${invoice.patient_id}`,
           patientPhone: invoice.patient_phone || '',
@@ -733,7 +763,8 @@ const CustomerPayment = () => {
           paidAmount: parseFloat(invoice.paid_amount || invoice.paid || 0),
           remainingAmount: parseFloat(invoice.remaining_amount || invoice.balance || 0),
           status: invoice.status || (parseFloat(invoice.remaining_amount || invoice.balance || 0) <= 0 ? 'PAID' : 'PENDING'),
-          dueDate: invoice.issued_date, // Use issued_date as due date
+          dueDate: invoice.due_date || issueDate,
+          bookingType: resolveInvoiceBookingType(invoice),
           // Store payment details for later use
           payments: paymentDetails.map(payment => ({
             id: payment.id,
@@ -754,7 +785,7 @@ const CustomerPayment = () => {
           paymentDate: lastPayment ? (lastPayment.paid_date || lastPayment.created_at) : null,
           paymentMode: lastPayment ? lastPayment.method : null,
           paymentMethod: lastPayment ? lastPayment.method : null,
-          date: invoice.issued_date, // For filtering
+          date: issueDate, // For filtering
           booking: invoice.booking || null,
         };
       });
@@ -789,7 +820,7 @@ const CustomerPayment = () => {
     setIsLoadingPatientDropdown(true);
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/patients/patient_dropdown/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/patients/patient_dropdown/`,
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -820,7 +851,7 @@ const CustomerPayment = () => {
     setIsLoadingMemberHistory(true);
     setMemberHistoryPayments([]);
     try {
-      const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}/booking/invoices/`;
+      const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/billing/invoices/`;
       const params = [
         `patient=${member.patientId}`,
         `filter_months=${Math.max(1, Math.min(12, months))}`,
@@ -857,7 +888,7 @@ const CustomerPayment = () => {
           return {
             id: `invoice_${invoice.invoice_number}_${index}`,
             invoiceNumber: invoice.invoice_number,
-            invoiceDate: invoice.issued_date,
+            invoiceDate: resolveInvoiceIssueDate(invoice),
             patientId: invoice.patient_id,
             patientName: invoice.patient_name,
             userId: invoice.user_id,
@@ -866,6 +897,7 @@ const CustomerPayment = () => {
             paidAmount: paid,
             remainingAmount: balance,
             status: invoice.status || (balance <= 0 ? 'PAID' : 'PENDING'),
+            bookingType: resolveInvoiceBookingType(invoice),
           };
         })
         .filter(
@@ -905,7 +937,7 @@ const CustomerPayment = () => {
     setIsLoadingSummary(true);
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/invoices/summary`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/invoices/summary`,
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -926,9 +958,9 @@ const CustomerPayment = () => {
   const PAYMENT_METHODS = [
     { value: 'CASH', label: 'Cash' },
     { value: 'UPI', label: 'UPI' },
-    { value: 'CARD', label: 'Card' },
-    { value: 'BANK', label: 'Bank' },
-    { value: 'CHEQUE', label: 'Cheque' },
+    { value: 'BANK_TRANSFER', label: 'Bank Transfer' },
+    { value: 'CHECK', label: 'Cheque' },
+    { value: 'OTHER', label: 'Other' },
   ];
 
   const getDefaultIstDateAndTime = useCallback(() => {
@@ -1005,7 +1037,7 @@ const CustomerPayment = () => {
       const paid_date = `${payForm.paidDate}T00:00:00+05:30`;
 
       await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/payments/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/payments/`,
         {
           invoice_id: Number(invoiceId),
           amount: amount.toFixed(2),
@@ -1106,7 +1138,7 @@ const CustomerPayment = () => {
         payload.patient_id = Number(patientId);
       }
       await axios.post(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/payments/create-unmapped/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/payments/create-unmapped/`,
         payload,
         {
           headers: {
@@ -1156,7 +1188,10 @@ const CustomerPayment = () => {
         inv.premium_amount != null && inv.premium_amount !== ''
           ? String(inv.premium_amount)
           : '',
-      issuedDate: inv.issued_date ? String(inv.issued_date).slice(0, 10) : '',
+      issuedDate: (() => {
+        const d = resolveInvoiceIssueDate(inv);
+        return d ? String(d).slice(0, 10) : '';
+      })(),
     });
   };
 
@@ -1179,7 +1214,7 @@ const CustomerPayment = () => {
 
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/invoices/${inv.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/invoices/${inv.id}/`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
         }
@@ -1262,7 +1297,7 @@ const CustomerPayment = () => {
       setIsSavingPaymentEdit(true);
       setError('');
       await axios.patch(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/payments/${editPayment.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/payments/${editPayment.id}/`,
         payload,
         {
           headers: {
@@ -1297,7 +1332,7 @@ const CustomerPayment = () => {
     try {
       setIsDeletingPayment(true);
       setError('');
-      await axios.delete(`${import.meta.env.VITE_BASEURL_CARE}/booking/payments/${editPayment.id}/`, {
+      await axios.delete(`${import.meta.env.VITE_BASEURL_CARE}/api/billing/payments/${editPayment.id}/`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       closeEditPaymentModal();
@@ -1531,6 +1566,12 @@ const CustomerPayment = () => {
         paymentMode: payment.paymentMode || payment.paymentMethod || payment.payment_method || 'Cash', // Default to Cash if not available
         serviceType: payment.serviceType,
         serviceDetails: payment.serviceDetails,
+        bookingType:
+          payment.bookingType ||
+          resolveInvoiceBookingType(payment) ||
+          resolveInvoiceBookingType({ booking: payment.booking }),
+        booking: payment.booking || null,
+        patientId: payment.patientId,
       };
       
       customerPatientMap[customerPatientKey].transactions.push(transaction);
@@ -1626,19 +1667,17 @@ const CustomerPayment = () => {
   }, [paymentsByMonth, selectedMonth, selectedServiceType, searchQuery]);
 
   // Calculate statistics from API summary data
+  // Summary: generated_invoices, total_amount, remaining_amount, unpaid/partially_paid/paid/overdue counts
+  // Do not surface paid_amount on the cards.
   const totalStats = useMemo(() => {
     if (summaryData) {
-      // Use API summary data with new response structure
-      // New API response: { total_invoices, total_amount, paid_amount, remaining_amount, unpaid_count, partially_paid_count, paid_count }
-      const totalPaymentDue = parseFloat(summaryData.remaining_amount || 0);
-
       return {
         unpaidCount: summaryData.unpaid_count || 0,
         partiallyPaidCount: summaryData.partially_paid_count || 0,
-        totalPaymentDue,
-        totalInvoices: summaryData.total_invoices || 0,
+        overdueCount: summaryData.overdue_count || 0,
+        totalPaymentDue: parseFloat(summaryData.remaining_amount || 0),
+        totalInvoices: summaryData.generated_invoices || summaryData.total_invoices || 0,
         totalAmount: parseFloat(summaryData.total_amount || 0),
-        paidAmount: parseFloat(summaryData.paid_amount || 0),
         paidCount: summaryData.paid_count || 0,
       };
     }
@@ -1651,17 +1690,20 @@ const CustomerPayment = () => {
     const totalAmount = customersData.reduce((sum, customer) => sum + (customer.totalInvoice || 0), 0);
     let unpaidCount = 0;
     let partiallyPaidCount = 0;
+    let overdueCount = 0;
     for (const customer of customersData) {
       for (const t of customer.transactions || []) {
         const status = String(t.status || t.invoice?.status || '').toUpperCase();
         if (status === 'UNPAID') unpaidCount += 1;
         else if (status === 'PARTIALLY_PAID') partiallyPaidCount += 1;
+        else if (status === 'OVERDUE') overdueCount += 1;
       }
     }
 
     return {
       unpaidCount,
       partiallyPaidCount,
+      overdueCount,
       totalPaymentDue,
       totalAmount,
     };
@@ -2021,7 +2063,7 @@ const CustomerPayment = () => {
       setIsSavingAdjustment(true);
       setError('');
       await axios.patch(
-        `${import.meta.env.VITE_BASEURL_CARE}/booking/invoices/${adjustInvoice.id}/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/invoices/${adjustInvoice.id}/`,
         payload,
         {
           headers: {
@@ -2180,8 +2222,8 @@ const CustomerPayment = () => {
         ) : (
           <>
 
-          {/* Statistics Cards */}
-          <div className="mb-0.5 grid w-full grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-5">
+          {/* Statistics Cards — summary API; no paid_amount card */}
+          <div className="mb-0.5 grid w-full grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-6">
             <div className="flex min-h-[3.25rem] w-full items-center gap-1.5 rounded border border-indigo-200 bg-linear-to-br from-indigo-50 to-indigo-100 p-2 shadow-sm">
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-indigo-200">
                 <FiUser className="h-3.5 w-3.5 text-indigo-800" aria-hidden />
@@ -2209,6 +2251,16 @@ const CustomerPayment = () => {
               <div className="min-w-0 flex-1">
                 <p className="text-[10px] leading-tight text-amber-700">Partially paid invoices</p>
                 <p className="text-sm font-bold leading-tight text-amber-900">{totalStats.partiallyPaidCount ?? 0}</p>
+              </div>
+            </div>
+
+            <div className="flex min-h-[3.25rem] w-full items-center gap-1.5 rounded border border-rose-200 bg-linear-to-br from-rose-50 to-rose-100 p-2 shadow-sm">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-rose-200">
+                <FiClock className="h-3.5 w-3.5 text-rose-800" aria-hidden />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-[10px] leading-tight text-rose-700">Overdue invoices</p>
+                <p className="text-sm font-bold leading-tight text-rose-900">{totalStats.overdueCount ?? 0}</p>
               </div>
             </div>
 
@@ -2781,11 +2833,15 @@ const CustomerPayment = () => {
                                   <tbody className="divide-y divide-gray-200">
                                     {customer.transactions.map((transaction) => {
                                       // Find invoice by invoice_number (new API structure) or id (old structure)
-                                      const invoice = invoices.find(inv => 
-                                        inv.invoice_number === transaction.invoiceId || 
-                                        inv.invoice_number === transaction.invoice ||
-                                        inv.id === transaction.invoiceId
-                                      );
+                                      const invoice = invoices.find((inv) => {
+                                        const sameNumber =
+                                          inv.invoice_number === transaction.invoiceId ||
+                                          inv.invoice_number === transaction.invoice ||
+                                          String(inv.id) === String(transaction.invoiceId);
+                                        if (!sameNumber) return false;
+                                        if (transaction.patientId == null || inv.patient_id == null) return true;
+                                        return String(inv.patient_id) === String(transaction.patientId);
+                                      });
                                       // Get payments from invoice - check both new structure (payment_details) and old structure (payments)
                                       const invoicePayments = invoice?.payments || 
                                                               (invoice?.payment_details ? invoice.payment_details.map(p => ({
@@ -2810,13 +2866,13 @@ const CustomerPayment = () => {
                                             switch (col.id) {
                                               case 'invoiceDate':
                                                 {
-                                                  const cashPayments = invoicePayments.filter(
-                                                    (p) => String(p.method || '').toUpperCase() === 'CASH' && p.id
-                                                  );
-                                                  const cashPaymentForAction =
-                                                    cashPayments.length > 0 ? cashPayments[cashPayments.length - 1] : null;
-                                                  const invoiceMenuKey = cashPaymentForAction
-                                                    ? `invoice-cash-${invoice?.id || transaction.id}-${cashPaymentForAction.id}`
+                                                  const editablePayments = invoicePayments.filter((p) => p.id);
+                                                  const paymentForAction =
+                                                    editablePayments.length > 0
+                                                      ? editablePayments[editablePayments.length - 1]
+                                                      : null;
+                                                  const invoiceMenuKey = paymentForAction
+                                                    ? `invoice-pay-${invoice?.id || transaction.id}-${paymentForAction.id}`
                                                     : null;
                                                   const isInvoiceMenuOpen = invoiceMenuKey && openPaymentActionMenu === invoiceMenuKey;
                                                   const dateNode = invoice?.id ? (
@@ -2837,7 +2893,7 @@ const CustomerPayment = () => {
                                                         ref={isInvoiceMenuOpen ? paymentActionMenuRef : null}
                                                         className="relative shrink-0 w-5 h-5 flex items-center justify-center"
                                                       >
-                                                        {cashPaymentForAction ? (
+                                                        {paymentForAction ? (
                                                           <>
                                                             <button
                                                               type="button"
@@ -2853,7 +2909,7 @@ const CustomerPayment = () => {
                                                                   type="button"
                                                                   onClick={() => {
                                                                     setOpenPaymentActionMenu(null);
-                                                                    openEditPaymentModal(invoice, cashPaymentForAction, 'edit');
+                                                                    openEditPaymentModal(invoice, paymentForAction, 'edit');
                                                                   }}
                                                                   className="block w-full text-left px-2 py-1.5 text-[11px] text-gray-700 hover:bg-gray-50 border-b border-gray-100"
                                                                 >
@@ -2863,7 +2919,7 @@ const CustomerPayment = () => {
                                                                   type="button"
                                                                   onClick={() => {
                                                                     setOpenPaymentActionMenu(null);
-                                                                    openEditPaymentModal(invoice, cashPaymentForAction, 'delete');
+                                                                    openEditPaymentModal(invoice, paymentForAction, 'delete');
                                                                   }}
                                                                   className="block w-full text-left px-2 py-1.5 text-[11px] text-red-700 hover:bg-red-50"
                                                                 >
@@ -2905,7 +2961,13 @@ const CustomerPayment = () => {
                                                 className += ' text-[11px] text-gray-700';
                                                 break;
                                               case 'locationType':
-                                                content = formatBookingLocationType(invoice?.booking?.location_type);
+                                                content = formatBookingLocationType(
+                                                  resolveInvoiceBookingType(invoice, transaction.bookingType) ||
+                                                    resolveInvoiceBookingType({
+                                                      booking: transaction.booking,
+                                                      booking_type: transaction.bookingType,
+                                                    })
+                                                );
                                                 className += ' text-[11px] text-gray-700 whitespace-nowrap';
                                                 break;
                                               case 'venue': {

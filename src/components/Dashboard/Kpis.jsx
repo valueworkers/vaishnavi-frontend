@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import {
   FiAlertCircle,
   FiBarChart2,
@@ -7,7 +7,6 @@ import {
   FiCheckCircle,
   FiClipboard,
   FiCreditCard,
-  FiInfo,
   FiInbox,
   FiRefreshCw,
   FiUserMinus,
@@ -15,6 +14,11 @@ import {
   FiUsers,
   FiXCircle,
 } from 'react-icons/fi'
+import {
+  fetchDashboardKpiStats,
+  fetchKpiDashboardBundle,
+  isKpiRowAllZero,
+} from '../../api/dashboardKpis'
 
 /** Semantic tones only (admin: indigo + slate; emerald/amber/rose for meaning). */
 const METRICS = [
@@ -80,13 +84,6 @@ const METRICS = [
     type: 'count',
     icon: FiUserMinus,
     tone: 'rose',
-  },
-  {
-    key: 'staffUnutilised',
-    label: 'Staff unutilised',
-    type: 'count',
-    icon: FiUsers,
-    tone: 'amber',
   },
 ]
 
@@ -177,13 +174,6 @@ const weeksOfMonth = (y, m) => {
   return weeks
 }
 
-const daysOfRange = ({ from, to }) => {
-  const out = []
-  const end = parse(to)
-  for (let d = parse(from); d <= end; d.setDate(d.getDate() + 1)) out.push(iso(d))
-  return out
-}
-
 const currentWeekIndex = (y, m) => {
   const today = iso(new Date())
   const i = weeksOfMonth(y, m).findIndex((w) => today >= w.from && today <= w.to)
@@ -212,61 +202,55 @@ const sumValues = (rows) => {
   return total
 }
 
-const hash = (str) => {
-  let h = 2166136261
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  return (h >>> 0) / 4294967295
-}
-
-export const mockFetchStats = async (ranges) =>
-  ranges.map((range) => {
-    const days = daysOfRange(range)
-    const out = {}
-    METRICS.forEach(({ key, type }) => {
-      out[key] = days.reduce((s, d) => {
-        const r = hash(d + key)
-        if (type === 'amount') {
-          const scale =
-            key === 'amountCollected' ? 180000 : key === 'staffPayout' ? 90000 : 35000
-          return s + Math.round((r * scale) / 100) * 100
-        }
-        const scale =
-          key === 'staffAbsent' || key === 'staffUnutilised'
-            ? 4
-            : key === 'bookingsCreated' || key === 'bookingsFulfilled'
-              ? 8
-              : 5
-        return s + Math.floor(r * r * scale)
-      }, 0)
-    })
-    return out
+/** Primary + optional child GETs (§14.5). */
+const useKpiBundle = ({ period, primary, children, fetchBundle, reloadKey = 0 }) => {
+  const [state, setState] = useState({
+    primary: null,
+    children: [],
+    loading: true,
+    error: null,
   })
-
-const useStats = (ranges, fetchStats, reloadKey = 0) => {
-  const [state, setState] = useState({ rows: [], loading: true, error: null })
-  const key = JSON.stringify(ranges)
+  const key = JSON.stringify({
+    period,
+    primary,
+    children: (children || []).map((c) => ({ from: c.from, to: c.to })),
+  })
 
   useEffect(() => {
     let cancelled = false
-    setState({ rows: [], loading: true, error: null })
-    Promise.resolve(fetchStats(JSON.parse(key)))
-      .then((rows) => !cancelled && setState({ rows, loading: false, error: null }))
-      .catch(
-        () =>
-          !cancelled &&
-          setState({
-            rows: [],
-            loading: false,
-            error: 'Could not load KPI data. Please try again.',
+    setState({ primary: null, children: [], loading: true, error: null })
+    const payload = JSON.parse(key)
+    Promise.resolve(
+      fetchBundle
+        ? fetchBundle(payload)
+        : fetchKpiDashboardBundle({
+            period: payload.period,
+            primary: payload.primary,
+            children: payload.children,
           })
-      )
+    )
+      .then((bundle) => {
+        if (cancelled) return
+        setState({
+          primary: bundle?.primary || null,
+          children: Array.isArray(bundle?.children) ? bundle.children : [],
+          loading: false,
+          error: null,
+        })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setState({
+          primary: null,
+          children: [],
+          loading: false,
+          error: 'Could not load KPI data. Please try again.',
+        })
+      })
     return () => {
       cancelled = true
     }
-  }, [key, fetchStats, reloadKey])
+  }, [key, fetchBundle, reloadKey])
 
   return state
 }
@@ -438,7 +422,7 @@ const Field = ({ id, label, children }) => (
   </div>
 )
 
-const Kpis = ({ fetchStats = mockFetchStats, defaultView = 'daily' }) => {
+const Kpis = ({ fetchStats: fetchStatsProp, defaultView = 'monthly' }) => {
   const now = new Date()
   const today = iso(now)
   const headingId = useId()
@@ -509,14 +493,45 @@ const Kpis = ({ fetchStats = mockFetchStats, defaultView = 'daily' }) => {
     }))
   }
 
-  const fetchRanges = children
-    ? children.map(({ from, to }) => ({ from, to }))
-    : ranges
-  const { rows, loading, error } = useStats(fetchRanges, fetchStats, reloadKey)
-  const values = children ? sumValues(rows) : rows[0] || {}
-  const childRows = children ? rows : []
-  const breakdownTotal = values
-  const isEmpty = !loading && !error && (children ? rows.length === 0 : !rows[0])
+  const primaryRange = ranges[0] || { from: today, to: today }
+  const fetchBundle = useCallback(
+    (payload) => {
+      if (fetchStatsProp) {
+        // Legacy prop: batch ranges with view period (tests / mocks)
+        return fetchDashboardKpiStats(
+          [payload.primary, ...(payload.children || [])],
+          payload.period
+        ).then((rows) => ({
+          primary: rows[0] || null,
+          children: (payload.children || []).length ? rows.slice(1) : [],
+        }))
+      }
+      return fetchKpiDashboardBundle(payload)
+    },
+    [fetchStatsProp]
+  )
+
+  const {
+    primary: primaryRow,
+    children: childRows,
+    loading,
+    error,
+  } = useKpiBundle({
+    period: view,
+    primary: primaryRange,
+    children: children || [],
+    fetchBundle,
+    reloadKey,
+  })
+
+  // Cards ← primary API; Total footer ← sum of child rows (Monthly/Quarterly/Yearly)
+  const values = primaryRow || {}
+  const breakdownTotal = children ? sumValues(childRows) : values
+  const isEmpty =
+    !loading &&
+    !error &&
+    isKpiRowAllZero(values) &&
+    (!children || childRows.length === 0 || childRows.every(isKpiRowAllZero))
 
   const highlight = useMemo(
     () => ({
@@ -620,19 +635,6 @@ const Kpis = ({ fetchStats = mockFetchStats, defaultView = 'daily' }) => {
           ))}
         </div>
       </header>
-
-      <div
-        role="status"
-        className="flex gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
-      >
-        <span className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-700">
-          <FiInfo className="h-3.5 w-3.5" aria-hidden />
-        </span>
-        <p className="leading-relaxed">
-          <span className="font-semibold">API pending.</span> Numbers use placeholder data until
-          the live analytics API is connected.
-        </p>
-      </div>
 
       <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm sm:p-3.5">
         <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
@@ -843,7 +845,7 @@ const Kpis = ({ fetchStats = mockFetchStats, defaultView = 'daily' }) => {
         </div>
       ) : null}
 
-      {children && !error ? (
+      {children && !error && !isEmpty ? (
         <div className="space-y-2 pt-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">Breakdown by {levelName}</h3>
