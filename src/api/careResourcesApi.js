@@ -179,23 +179,25 @@ function friendly(err, fallback) {
 
 export async function listCatalogResources({
   page = 1,
-  pageSize = 50,
+  pageSize = 20,
   search = '',
   category = '',
   tags = '',
-  ordering = '-created_at',
+  ordering = '',
+  isActive,
 } = {}) {
+  const params = {
+    page,
+    page_size: pageSize,
+    search: search || undefined,
+    category: category || undefined,
+    tags: tags || undefined,
+    ordering: ordering || undefined,
+  }
+  if (isActive === true || isActive === false) params.is_active = isActive
   const { data } = await axios.get(`${base()}/api/catalog/resources/`, {
     headers: authHeaders(),
-    params: {
-      page,
-      page_size: pageSize,
-      search: search || undefined,
-      category: category || undefined,
-      tags: tags || undefined,
-      ordering: ordering || undefined,
-      is_active: true,
-    },
+    params,
   })
   return {
     results: listFrom(data).map(normalizeResource),
@@ -608,6 +610,19 @@ export async function issueMonthEndResourceInvoice({ patient, billingMonth }) {
   const { data } = await axios.post(
     `${base()}/api/billing/resource-invoices/month-end/`,
     { patient: String(patient), billing_month: billingMonth },
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return data
+}
+
+/** POST /api/billing/resource-invoices/{id}/void/ with empty JSON body. */
+export async function voidResourceInvoice(invoiceId) {
+  if (invoiceId == null || invoiceId === '') {
+    throw new Error('Invoice id is required to void.')
+  }
+  const { data } = await axios.post(
+    `${base()}/api/billing/resource-invoices/${invoiceId}/void/`,
+    {},
     { headers: authHeaders({ 'Content-Type': 'application/json' }) }
   )
   return data

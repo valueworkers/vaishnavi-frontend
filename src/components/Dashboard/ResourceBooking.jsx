@@ -9,6 +9,7 @@ import {
   friendlyCareResourcesError,
   getMonthEndResourceInvoice,
   issueMonthEndResourceInvoice,
+  voidResourceInvoice,
   listCatalogResourcesDropdown,
   listPatientResources,
   listResourceVariants,
@@ -23,6 +24,7 @@ import {
 import { btnGhost, btnPrimary, btnSecondary, fieldClass, labelClass } from '../../utils/ui'
 import PageHeader from '../wix-ui/PageHeader'
 import StatusBanner from '../wix-ui/StatusBanner'
+import ConfirmDialog from '../wix-ui/ConfirmDialog'
 import Modal from '../wix-ui/Modal'
 import SearchPick from '../wix-ui/SearchPick'
 import InvoiceDocumentPreview from '../wix-ui/InvoiceDocumentPreview'
@@ -197,6 +199,7 @@ function downloadResourceImportTemplate() {
 
 /** Patient-resources list columns (API fields + actions). */
 const DAILY_COLUMNS = [
+  { id: 'select', label: 'Select', locked: true },
   { id: 'patient_name', label: 'Patient' },
   { id: 'patient', label: 'Patient ID' },
   { id: 'date', label: 'Date' },
@@ -261,7 +264,8 @@ function loadDailyColumnOrder() {
     for (const id of DAILY_COLUMN_IDS) {
       if (!next.includes(id)) next.push(id)
     }
-    return next
+    const middle = next.filter((id) => id !== 'select' && id !== 'actions')
+    return ['select', ...middle, 'actions']
   } catch {
     return [...DAILY_COLUMN_IDS]
   }
@@ -269,13 +273,16 @@ function loadDailyColumnOrder() {
 
 function loadDailyColumnVisibility() {
   const base = Object.fromEntries(
-    DAILY_COLUMN_IDS.map((id) => [id, id === 'actions' ? true : !DAILY_DEFAULT_HIDDEN.has(id)])
+    DAILY_COLUMN_IDS.map((id) => [
+      id,
+      id === 'actions' || id === 'select' ? true : !DAILY_DEFAULT_HIDDEN.has(id),
+    ])
   )
   try {
     const saved = JSON.parse(localStorage.getItem(DAILY_LS_VIS) || '{}')
     if (!saved || typeof saved !== 'object') return base
     for (const id of DAILY_COLUMN_IDS) {
-      if (id === 'actions') {
+      if (id === 'actions' || id === 'select') {
         base[id] = true
         continue
       }
@@ -289,13 +296,19 @@ function loadDailyColumnVisibility() {
 
 function reorderDailyColumns(order, fromId, toId) {
   if (!fromId || !toId || fromId === toId) return order
-  if (fromId === 'actions' || toId === 'actions') return order
-  const data = order.filter((id) => id !== 'actions' && id !== fromId)
+  if (
+    fromId === 'actions' ||
+    toId === 'actions' ||
+    fromId === 'select' ||
+    toId === 'select'
+  ) {
+    return order
+  }
+  const data = order.filter((id) => id !== 'select' && id !== 'actions' && id !== fromId)
   const toIdx = data.indexOf(toId)
   if (toIdx < 0) return order
   data.splice(toIdx, 0, fromId)
-  data.push('actions')
-  return data
+  return ['select', ...data, 'actions']
 }
 
 function escapeHtml(value) {
@@ -307,7 +320,7 @@ function escapeHtml(value) {
 }
 
 function dailyCellText(row, colId) {
-  if (!row || colId === 'actions') return ''
+  if (!row || colId === 'actions' || colId === 'select') return ''
   const raw = row[colId]
   if (raw == null || raw === '') return '—'
   if (DAILY_MONEY_COLS.has(colId)) {
@@ -322,7 +335,7 @@ function dailyCellText(row, colId) {
 }
 
 function dailyCellDisplay(row, colId) {
-  if (!row || colId === 'actions') return null
+  if (!row || colId === 'actions' || colId === 'select') return null
   const text = dailyCellText(row, colId)
   if (DAILY_MONEY_COLS.has(colId) && text !== '—') return moneyFixed(text)
   return text
@@ -516,6 +529,8 @@ export default function ResourceBooking() {
   const [showDailyColumnChooser, setShowDailyColumnChooser] = useState(false)
   const [dragDailyColId, setDragDailyColId] = useState(null)
   const [dailyExportError, setDailyExportError] = useState('')
+  const [selectedDailyId, setSelectedDailyId] = useState(null)
+  const [dailyShareInfo, setDailyShareInfo] = useState('')
   const [importOpen, setImportOpen] = useState(false)
   const [importFile, setImportFile] = useState(null)
   const [importError, setImportError] = useState('')
@@ -525,6 +540,8 @@ export default function ResourceBooking() {
   const [invoiceLoading, setInvoiceLoading] = useState(false)
   const [invoiceData, setInvoiceData] = useState(null)
   const [issuing, setIssuing] = useState(false)
+  const [voiding, setVoiding] = useState(false)
+  const [voidConfirmOpen, setVoidConfirmOpen] = useState(false)
   const [invColumnOrder, setInvColumnOrder] = useState(loadInvColumnOrder)
   const [invColumnVisibility, setInvColumnVisibility] = useState(loadInvColumnVisibility)
   const [showInvColumnChooser, setShowInvColumnChooser] = useState(false)
@@ -604,8 +621,11 @@ export default function ResourceBooking() {
     try {
       const data = await listPatientResources({ page: 1, pageSize: 100, date, ordering: '-date' })
       setMaps(data.results || [])
+      setSelectedDailyId(null)
+      setDailyShareInfo('')
     } catch (err) {
       setMaps([])
+      setSelectedDailyId(null)
       setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load mappings.') })
     } finally {
       setMapsLoading(false)
@@ -736,7 +756,7 @@ export default function ResourceBooking() {
   const dailyVisibleColumns = useMemo(
     () =>
       dailyColumnOrder.filter(
-        (id) => id === 'actions' || dailyColumnVisibility[id] !== false
+        (id) => id === 'actions' || id === 'select' || dailyColumnVisibility[id] !== false
       ),
     [dailyColumnOrder, dailyColumnVisibility]
   )
@@ -747,7 +767,7 @@ export default function ResourceBooking() {
   )
 
   const dailyExportColumnIds = useMemo(
-    () => dailyVisibleColumns.filter((id) => id !== 'actions'),
+    () => dailyVisibleColumns.filter((id) => id !== 'actions' && id !== 'select'),
     [dailyVisibleColumns]
   )
 
@@ -1321,6 +1341,31 @@ export default function ResourceBooking() {
     }
   }
 
+  const invoiceRecordId = invoiceData?.id ?? invoiceData?.invoice_id ?? invoiceData?.invoice ?? null
+  const invoiceStatus = String(invoiceData?.status || '').toUpperCase()
+  const invoiceAlreadyVoided =
+    invoiceStatus === 'VOID' || invoiceStatus === 'VOIDED' || invoiceStatus === 'CANCELLED'
+
+  const onVoidMonthEnd = async () => {
+    if (invoiceRecordId == null || invoiceRecordId === '') {
+      setBanner({ type: 'error', text: 'No invoice id to void. Issue the invoice first.' })
+      return
+    }
+    setVoiding(true)
+    try {
+      await voidResourceInvoice(invoiceRecordId)
+      setVoidConfirmOpen(false)
+      setBanner({ type: 'success', text: 'Resource invoice voided.' })
+      setPdfOpen(false)
+      setInvoiceData(null)
+      setInvoicePatient(null)
+    } catch (err) {
+      setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not void invoice.') })
+    } finally {
+      setVoiding(false)
+    }
+  }
+
   const exportInvoiceExcel = () => {
     if (!invoicePatient) return
     if (!invVisibleColumns.length) {
@@ -1399,6 +1444,8 @@ export default function ResourceBooking() {
                 onChange={(e) => {
                   setFilterDate(e.target.value)
                   setDailyExportError('')
+                  setSelectedDailyId(null)
+                  setDailyShareInfo('')
                 }}
                 className={fieldClass}
               />
@@ -1432,7 +1479,7 @@ export default function ResourceBooking() {
                   </p>
                   <div className="space-y-0.5">
                     {dailyColumnOrder
-                      .filter((id) => id !== 'actions')
+                      .filter((id) => id !== 'actions' && id !== 'select')
                       .map((colId) => (
                         <label
                           key={colId}
@@ -1456,6 +1503,26 @@ export default function ResourceBooking() {
               ) : null}
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedDailyId == null) {
+                    setDailyShareInfo('')
+                    setDailyExportError('Select one mapping row, then share on WhatsApp.')
+                    return
+                  }
+                  setDailyExportError('')
+                  setDailyShareInfo(
+                    'WhatsApp share API is still in progress. The selected mapping is ready; send will be wired when the endpoint is available.'
+                  )
+                }}
+                disabled={mapsLoading || dailyRows.length === 0 || selectedDailyId == null}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-600 bg-emerald-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                aria-label="Share selected mapping on WhatsApp"
+              >
+                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                WhatsApp
+              </button>
               <button
                 type="button"
                 onClick={openImportModal}
@@ -1488,6 +1555,11 @@ export default function ResourceBooking() {
               {dailyExportError}
             </div>
           ) : null}
+          {dailyShareInfo ? (
+            <div className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800" role="status">
+              {dailyShareInfo}
+            </div>
+          ) : null}
 
           {mapsLoading ? (
             <div className="rounded-xl border border-slate-200 py-10 text-center text-sm text-slate-500">
@@ -1510,7 +1582,7 @@ export default function ResourceBooking() {
                 <thead className="bg-slate-100">
                   <tr>
                     {dailyVisibleColumns.map((colId) => {
-                      const locked = colId === 'actions'
+                      const locked = colId === 'actions' || colId === 'select'
                       return (
                         <th
                           key={colId}
@@ -1548,31 +1620,66 @@ export default function ResourceBooking() {
                             locked ? '' : 'cursor-grab active:cursor-grabbing'
                           } ${dragDailyColId === colId ? 'bg-indigo-50' : ''}`}
                         >
-                          <span className="inline-flex items-center gap-1">
-                            {!locked ? (
-                              <span className="text-slate-400" aria-hidden>
-                                ⋮
-                              </span>
-                            ) : null}
-                            {DAILY_COLUMN_LABEL[colId] || colId}
-                          </span>
+                          {colId === 'select' ? (
+                            <span className="sr-only">Select row</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1">
+                              {!locked ? (
+                                <span className="text-slate-400" aria-hidden>
+                                  ⋮
+                                </span>
+                              ) : null}
+                              {DAILY_COLUMN_LABEL[colId] || colId}
+                            </span>
+                          )}
                         </th>
                       )
                     })}
                   </tr>
                 </thead>
                 <tbody>
-                  {dailyRows.map((row) => (
-                    <tr key={row.id} className="border-t border-slate-100 hover:bg-slate-50/80">
+                  {dailyRows.map((row) => {
+                    const selected = selectedDailyId != null && String(selectedDailyId) === String(row.id)
+                    return (
+                    <tr
+                      key={row.id}
+                      className={`border-t border-slate-100 hover:bg-slate-50/80 ${
+                        selected ? 'bg-indigo-50/70' : ''
+                      }`}
+                    >
                       {dailyVisibleColumns.map((colId) => (
                         <td
                           key={colId}
                           className={`max-w-[14rem] truncate px-1.5 py-1.5 align-middle ${
                             DAILY_MONEY_COLS.has(colId) ? 'tabular-nums' : ''
                           }`}
-                          title={colId === 'actions' ? undefined : dailyCellText(row, colId)}
+                          title={
+                            colId === 'actions' || colId === 'select'
+                              ? undefined
+                              : dailyCellText(row, colId)
+                          }
                         >
-                          {colId === 'actions' ? (
+                          {colId === 'select' ? (
+                            <input
+                              type="radio"
+                              name="rb-daily-share"
+                              checked={selected}
+                              onClick={() => {
+                                if (selected) setSelectedDailyId(null)
+                              }}
+                              onChange={() => {
+                                setSelectedDailyId(row.id)
+                                setDailyExportError('')
+                                setDailyShareInfo('')
+                              }}
+                              className="h-3.5 w-3.5 accent-indigo-600"
+                              aria-label={
+                                selected
+                                  ? `Unselect mapping for ${row.patientName || row.patient_name || row.id}`
+                                  : `Select mapping for ${row.patientName || row.patient_name || row.id}`
+                              }
+                            />
+                          ) : colId === 'actions' ? (
                             <button
                               type="button"
                               onClick={() => removeMap(row.id)}
@@ -1599,15 +1706,16 @@ export default function ResourceBooking() {
                         </td>
                       ))}
                     </tr>
-                  ))}
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
           )}
           {!mapsLoading && dailyRows.length > 0 ? (
             <p className="text-[10px] text-slate-500">
-              {dailyRows.length} mapping{dailyRows.length === 1 ? '' : 's'} · drag column headers to reorder ·
-              Column Chooser toggles visibility
+              {dailyRows.length} mapping{dailyRows.length === 1 ? '' : 's'} · select one row for WhatsApp · drag
+              column headers to reorder · Column Chooser toggles visibility
             </p>
           ) : null}
         </div>
@@ -1697,11 +1805,27 @@ export default function ResourceBooking() {
             <button
               type="button"
               className={btnSecondary}
-              disabled={!invoicePatient || !invoiceLines.length || issuing}
+              disabled={!invoicePatient || !invoiceLines.length || issuing || voiding}
               onClick={onIssueMonthEnd}
             >
               {issuing ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               Issue
+            </button>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              disabled={
+                !invoicePatient ||
+                invoiceRecordId == null ||
+                invoiceRecordId === '' ||
+                invoiceAlreadyVoided ||
+                issuing ||
+                voiding
+              }
+              onClick={() => setVoidConfirmOpen(true)}
+            >
+              {voiding ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+              Void
             </button>
             <button type="button" className={btnSecondary} disabled={!invoicePatient || !invoiceLines.length} onClick={openPdfEditor}>
               PDF
@@ -1743,11 +1867,13 @@ export default function ResourceBooking() {
                     <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">Status</p>
                     <span
                       className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                        String(invoiceData.status || '').toUpperCase() === 'DRAFT'
+                        invoiceStatus === 'DRAFT'
                           ? 'bg-amber-50 text-amber-800'
-                          : String(invoiceData.status || '').toUpperCase() === 'ISSUED'
+                          : invoiceStatus === 'ISSUED'
                             ? 'bg-emerald-50 text-emerald-800'
-                            : 'bg-slate-100 text-slate-700'
+                            : invoiceAlreadyVoided
+                              ? 'bg-rose-50 text-rose-800'
+                              : 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {invoiceData.status || '—'}
@@ -2508,6 +2634,15 @@ export default function ResourceBooking() {
           </div>
         </div>
       </Modal>
+      <ConfirmDialog
+        open={voidConfirmOpen}
+        onClose={() => !voiding && setVoidConfirmOpen(false)}
+        onConfirm={onVoidMonthEnd}
+        title="Void invoice"
+        message={`Void invoice ${invoiceData?.invoice_number || ''}? This cannot be undone.`}
+        confirmLabel="Void invoice"
+        loading={voiding}
+      />
     </div>
   )
 }

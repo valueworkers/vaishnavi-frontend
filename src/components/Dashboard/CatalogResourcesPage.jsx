@@ -4,6 +4,7 @@ import {
   FiChevronDown,
   FiChevronRight,
   FiEdit2,
+  FiFilter,
   FiImage,
   FiLoader,
   FiPackage,
@@ -47,7 +48,13 @@ import Modal from '../wix-ui/Modal'
 import { EmptyState, ErrorState } from '../wix-ui/PageState'
 import StatusBanner from '../wix-ui/StatusBanner'
 
-const PAGE_SIZE = 40
+const PAGE_SIZE = 20
+
+const ACTIVE_FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'active', label: 'Active' },
+  { id: 'inactive', label: 'Inactive' },
+]
 const LS_ORDER = 'catalogResources_columnOrder'
 const LS_VIS = 'catalogResources_columnVisibility'
 const LS_VARIANT_ORDER = 'catalogResources_variantColumnOrder'
@@ -311,6 +318,9 @@ export default function CatalogResourcesPage({ headerActions = null }) {
   const [banner, setBanner] = useState(null)
   const [searchInput, setSearchInput] = useState('')
   const [q, setQ] = useState('')
+  const [activeFilter, setActiveFilter] = useState('all')
+  const [activeFilterOpen, setActiveFilterOpen] = useState(false)
+  const activeFilterRef = useRef(null)
   const [page, setPage] = useState(1)
   const [count, setCount] = useState(0)
   const [hasNext, setHasNext] = useState(false)
@@ -364,6 +374,8 @@ export default function CatalogResourcesPage({ headerActions = null }) {
           page: pageNum,
           pageSize: PAGE_SIZE,
           search: q,
+          isActive:
+            activeFilter === 'active' ? true : activeFilter === 'inactive' ? false : undefined,
         })
         setRows(data.results)
         setPage(pageNum)
@@ -383,8 +395,26 @@ export default function CatalogResourcesPage({ headerActions = null }) {
         setLoading(false)
       }
     },
-    [q]
+    [q, activeFilter]
   )
+
+  useEffect(() => {
+    if (!activeFilterOpen) return undefined
+    const onDoc = (e) => {
+      if (activeFilterRef.current && !activeFilterRef.current.contains(e.target)) {
+        setActiveFilterOpen(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setActiveFilterOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [activeFilterOpen])
 
   useEffect(() => {
     load(1)
@@ -1061,17 +1091,21 @@ export default function CatalogResourcesPage({ headerActions = null }) {
         <ErrorState message={error} onRetry={() => load(1)} />
       ) : rows.length === 0 ? (
         <EmptyState
-          title="No catalog resources"
-          description="Create a CARE catalog resource (with optional variants) to map to patients in Resource Booking."
-          actionLabel="Add resource"
-          onAction={openCreate}
+          title={q || activeFilter !== 'all' ? 'No matching resources' : 'No catalog resources'}
+          description={
+            q || activeFilter !== 'all'
+              ? 'Try another search or Active filter (Active, Inactive, or All).'
+              : 'Create a CARE catalog resource (with optional variants) to map to patients in Resource Booking.'
+          }
+          actionLabel={activeFilter !== 'all' ? 'Show all' : 'Add resource'}
+          onAction={activeFilter !== 'all' ? () => setActiveFilter('all') : openCreate}
           icon={<FiPackage className="h-7 w-7" aria-hidden />}
         />
       ) : (
         <div className={`${tableWrapClass} min-w-0 max-w-full overflow-x-hidden`}>
           <div
             className={`min-w-0 max-w-full overflow-x-auto ${
-              showColumnChooser || rows.length <= 2 ? 'min-h-[12rem]' : ''
+              showColumnChooser || activeFilterOpen || rows.length <= 2 ? 'min-h-[12rem]' : ''
             }`}
           >
             <table className="w-full min-w-max border-collapse text-left text-[11px] text-slate-700">
@@ -1087,6 +1121,10 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                           locked
                             ? undefined
                             : (e) => {
+                                if (e.target.closest('button')) {
+                                  e.preventDefault()
+                                  return
+                                }
                                 setDragColId(colId)
                                 e.dataTransfer.effectAllowed = 'move'
                               }
@@ -1118,6 +1156,56 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                       >
                         {colId === 'expand' ? (
                           <span className="sr-only">Expand</span>
+                        ) : colId === 'is_active' ? (
+                          <span className="relative inline-flex items-center gap-1" ref={activeFilterRef}>
+                            <span className="text-slate-400" aria-hidden>
+                              ⋮
+                            </span>
+                            {COLUMN_LABEL[colId] || colId}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setActiveFilterOpen((prev) => !prev)
+                              }}
+                              className={`inline-flex h-5 w-5 items-center justify-center rounded hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                                activeFilter !== 'all' ? 'text-indigo-700' : 'text-slate-500'
+                              }`}
+                              aria-label="Filter by active status"
+                              aria-expanded={activeFilterOpen}
+                              aria-haspopup="menu"
+                            >
+                              <FiFilter className="h-3 w-3" aria-hidden />
+                            </button>
+                            {activeFilterOpen ? (
+                              <span
+                                className="absolute left-0 top-full z-50 mt-1 min-w-[7.5rem] rounded-lg border border-slate-200 bg-white p-1 shadow-lg"
+                                role="menu"
+                                aria-label="Active status filter"
+                              >
+                                {ACTIVE_FILTERS.map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={activeFilter === opt.id}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setActiveFilter(opt.id)
+                                      setActiveFilterOpen(false)
+                                    }}
+                                    className={`flex w-full rounded px-2 py-1 text-left text-[11px] font-medium ${
+                                      activeFilter === opt.id
+                                        ? 'bg-indigo-50 text-indigo-700'
+                                        : 'text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </span>
+                            ) : null}
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1">
                             {!locked ? (
