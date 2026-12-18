@@ -18,7 +18,11 @@ export function clearTenantAuthLocal() {
 
 export function saveTenantAuthSession(payload = {}) {
   const user = payload.user || {}
-  const role = user.user_type || user.primary_role || user.role || payload.user_type || ''
+  const roleRaw = user.user_type || user.primary_role || user.role || payload.user_type || ''
+  const role = String(roleRaw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '_')
   const userData = {
     id: user.id,
     email: user.email,

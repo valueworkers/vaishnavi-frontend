@@ -14,7 +14,7 @@ import {
   FiChevronLeft,
   FiChevronRight,
 } from 'react-icons/fi'
-import { hasOwnerPrivileges } from '../utils/authRoles'
+import { hasOwnerPrivileges, isCustomer as checkIsCustomer } from '../utils/authRoles'
 
 const MyOrders = () => {
   const [query, setQuery] = useState('')
@@ -158,9 +158,7 @@ const MyOrders = () => {
     }
   }, [])
 
-  const isCustomer = useMemo(() => {
-    return authUser?.user_type === 'CUSTOMER'
-  }, [authUser])
+  const isCustomer = useMemo(() => checkIsCustomer(authUser), [authUser])
 
   const isVsreOwner = useMemo(() => hasOwnerPrivileges(authUser), [authUser])
 
