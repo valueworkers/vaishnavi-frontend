@@ -583,7 +583,7 @@ const MainDashboard = () => {
                                 : 'font-normal text-gray-600 hover:bg-gray-50')
                             }
                           >
-                            Payment
+                            Collections
                           </button>
                         </div>
                       )}

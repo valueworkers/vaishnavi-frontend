@@ -354,7 +354,7 @@ const LocationPackage = () => {
     }
   }, [location, isVsreOwner, loadServicesForLocation]);
 
-  // Visible flow (§16): packages for selected service via by_belongs_to + list fallback
+  // Visible flow (§16): packages for selected service via packages list
   const loadPackagesForService = useCallback(async (serviceId) => {
     if (!serviceId) {
       setServicePackages([]);

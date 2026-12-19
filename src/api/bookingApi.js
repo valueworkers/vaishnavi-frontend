@@ -26,45 +26,22 @@ export async function fetchPublicServiceDropdown(serviceType) {
 }
 
 /**
- * GET /api/billing/packages/by_belongs_to/
- * Fallback: GET /api/billing/packages/?object_id=&package_type=&is_active=true
+ * GET /api/billing/packages/?content_type_name=&object_id=
+ * Optional package_type is kept when callers already pass it.
  * Returns [] when none found (never throws solely for empty/404).
  */
 export async function fetchPackagesByBelongsTo({ entity = 'service', id, packageType } = {}) {
   if (id == null || id === '') return []
 
-  const entityVariants = Array.from(
-    new Set(
-      [entity, String(entity || '').toLowerCase(), String(entity || '').toLowerCase() === 'venue' ? 'Venue' : null].filter(
-        Boolean
-      )
-    )
-  )
-
-  for (const ent of entityVariants) {
-    try {
-      const { data } = await axios.get(`${base()}/api/billing/packages/by_belongs_to/`, {
-        headers: authHeaders(),
-        params: {
-          entity: ent,
-          id,
-          package_type: packageType || undefined,
-        },
-      })
-      const list = listFrom(data)
-      if (list.length) return list
-    } catch {
-      /* try next entity variant / fallback */
-    }
-  }
+  const contentTypeName = String(entity || 'service').trim().toLowerCase() || 'service'
 
   try {
     const { data } = await axios.get(`${base()}/api/billing/packages/`, {
       headers: authHeaders(),
       params: {
+        content_type_name: contentTypeName,
         object_id: id,
         package_type: packageType || undefined,
-        is_active: true,
       },
     })
     const typed = listFrom(data)
@@ -74,12 +51,14 @@ export async function fetchPackagesByBelongsTo({ entity = 'service', id, package
     if (status !== 404 && !packageType) throw err
   }
 
-  // Untyped object_id fallback when typed filter returned empty
   if (packageType) {
     try {
       const { data } = await axios.get(`${base()}/api/billing/packages/`, {
         headers: authHeaders(),
-        params: { object_id: id, is_active: true },
+        params: {
+          content_type_name: contentTypeName,
+          object_id: id,
+        },
       })
       return listFrom(data)
     } catch (err) {

@@ -565,7 +565,7 @@ const InHouse = () => {
     }
   }, [])
 
-  // Load packages for venue (In House inpatient): by_belongs_to + packages list fallback
+  // Load packages for venue (In House inpatient): packages/?content_type_name=venue&object_id=
   const loadPackagesForVenue = useCallback(async (venueId) => {
     if (!venueId) return
     const accessToken = localStorage.getItem('access_token')
@@ -2445,7 +2445,7 @@ const InHouse = () => {
     setCurrentStep(3)
     setIsLocalityDropdownOpen(false)
     try {
-      await loadPackagesForVenue(venue.id) // In House (Inpatient Care): /api/billing/packages/by_belongs_to/?entity=Venue&id={venueId}
+      await loadPackagesForVenue(venue.id) // In House (Inpatient Care): /api/billing/packages/?content_type_name=venue&object_id={venueId}
     } catch (err) {
       console.error('handleVenueSelect: Error loading venue packages', err)
     }

@@ -158,8 +158,8 @@ const AddEmployeeForm = ({
     });
 
     try {
-      const response = await axios.get(`${careBaseUrl()}/api/billing/packages/by_belongs_to/`, {
-        params: { entity: 'service', id },
+      const response = await axios.get(`${careBaseUrl()}/api/billing/packages/`, {
+        params: { content_type_name: 'service', object_id: id },
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       setPackagesByServiceId((prev) => ({

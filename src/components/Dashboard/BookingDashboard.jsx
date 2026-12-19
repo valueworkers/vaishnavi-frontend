@@ -1996,20 +1996,23 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
 
     try {
       const response = await axios.get(
-        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/packages/by_belongs_to/`,
+        `${import.meta.env.VITE_BASEURL_CARE}/api/billing/packages/`,
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
           },
           params: {
-            entity: 'service',
-            id: serviceId
+            content_type_name: 'service',
+            object_id: serviceId
           }
         }
       );
 
-      // Handle response - API returns direct array
-      const packagesData = Array.isArray(response.data) ? response.data : [];
+      const packagesData = Array.isArray(response.data)
+        ? response.data
+        : Array.isArray(response.data?.results)
+          ? response.data.results
+          : [];
       setServicePackages(prev => ({
         ...prev,
         [customerId]: packagesData
@@ -2312,7 +2315,7 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
     };
     const booking = customers.find((c) => String(c.id) === String(bookingId) || String(c.bookingId) === String(bookingId));
     const rowServiceId = service.service_id ?? service.service ?? null;
-    // Never use secondary/ternary order id as service id for by_belongs_to
+    // Never use secondary/ternary order id as service id for packages list
     const serviceIdFromApi = rowServiceId ?? booking?.serviceId ?? null;
     const initialStatus = service.status || booking?.status || 'BOOKED';
     const packageIdValue =
@@ -2583,7 +2586,7 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
     }
   }, [fetchCustomers, viewMode, activeOrdersTab, selectedLocation, appliedSearchQuery, selectedServiceId, showAlert]);
 
-  // Fetch packages for the service when Edit modal opens (by_belongs_to?entity=service&id=serviceId)
+  // Fetch packages for the service when Edit modal opens (packages/?content_type_name=service&object_id=)
   useEffect(() => {
     if (!editingService || editingService.serviceId == null) {
       setEditServicePackages([]);
@@ -2595,13 +2598,17 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
       setIsLoadingEditServicePackages(true);
       try {
         const response = await axios.get(
-          `${import.meta.env.VITE_BASEURL_CARE}/api/billing/packages/by_belongs_to/`,
+          `${import.meta.env.VITE_BASEURL_CARE}/api/billing/packages/`,
           {
             headers: { Authorization: `Bearer ${accessToken}` },
-            params: { entity: 'service', id: editingService.serviceId },
+            params: { content_type_name: 'service', object_id: editingService.serviceId },
           }
         );
-        const packagesData = Array.isArray(response.data) ? response.data : [];
+        const packagesData = Array.isArray(response.data)
+          ? response.data
+          : Array.isArray(response.data?.results)
+            ? response.data.results
+            : [];
         setEditServicePackages(packagesData);
       } catch (error) {
         console.error('Error fetching packages for edit service:', error);

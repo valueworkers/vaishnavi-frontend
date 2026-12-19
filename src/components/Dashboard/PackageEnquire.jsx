@@ -400,7 +400,7 @@ const PackageEnquire = () => {
     try {
       const token = localStorage.getItem('access_token')
       const response = await axios.get(
-        `${baseUrl}/api/billing/packages/by_belongs_to/?id=${serviceId}&entity=service`,
+        `${baseUrl}/api/billing/packages/?content_type_name=service&object_id=${serviceId}`,
         {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         }
