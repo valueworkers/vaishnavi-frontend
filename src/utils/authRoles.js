@@ -4,6 +4,7 @@ export const USER_TYPES = {
   MASTER_ADMIN: 'MASTER_ADMIN',
   SUPER_ADMIN: 'SUPER_ADMIN',
   TENANT_ADMIN: 'TENANT_ADMIN',
+  TENANT_OWNER: 'TENANT_OWNER',
   VSRE_OWNER: 'VSRE_OWNER',
   OWNER: 'OWNER',
   ADMIN: 'ADMIN',
@@ -33,7 +34,10 @@ export const isMasterAdmin = (userOrType) => {
   return type === USER_TYPES.MASTER_ADMIN || type === USER_TYPES.SUPER_ADMIN
 }
 
-export const isVsreOwner = (userOrType) => getUserType(userOrType) === USER_TYPES.VSRE_OWNER
+export const isVsreOwner = (userOrType) => {
+  const type = getUserType(userOrType)
+  return type === USER_TYPES.VSRE_OWNER || type === USER_TYPES.TENANT_OWNER
+}
 
 export const isCustomer = (userOrType) => getUserType(userOrType) === USER_TYPES.CUSTOMER
 
@@ -53,6 +57,7 @@ export const hasOwnerPrivileges = (userOrType) => {
   const type = getUserType(userOrType)
   return (
     type === USER_TYPES.VSRE_OWNER ||
+    type === USER_TYPES.TENANT_OWNER ||
     type === USER_TYPES.TENANT_ADMIN ||
     type === USER_TYPES.OWNER ||
     type === USER_TYPES.ADMIN ||

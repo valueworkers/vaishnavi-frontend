@@ -1807,18 +1807,25 @@ const StaffDashboard = () => {
       setIsLoadingStaffDocuments(true);
       try {
         const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-        const response = await axios.get(`${baseUrl}/accounts/user-documents/`, {
-          params: { user: staffId },
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-        });
-
-        const rawList = Array.isArray(response.data)
-          ? response.data
-          : Array.isArray(response.data?.results)
-            ? response.data.results
-            : [];
+        const rawList = [];
+        let page = 1;
+        let hasMore = true;
+        while (hasMore && page <= 20) {
+          const response = await axios.get(`${baseUrl}/api/auth/user-documents/`, {
+            params: { user: staffId, page, page_size: 100 },
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          });
+          const pageItems = Array.isArray(response.data)
+            ? response.data
+            : Array.isArray(response.data?.results)
+              ? response.data.results
+              : [];
+          rawList.push(...pageItems);
+          hasMore = Boolean(response.data?.next) && pageItems.length > 0;
+          page += 1;
+        }
 
         const detailedList = await Promise.all(
           rawList.map(async (entry) => {
@@ -1826,7 +1833,7 @@ const StaffDashboard = () => {
             if (!documentId) return entry;
             try {
               const detailResponse = await axios.get(
-                `${baseUrl}/accounts/user-documents/${documentId}/`,
+                `${baseUrl}/api/auth/user-documents/${documentId}/`,
                 {
                   headers: {
                     Authorization: `Bearer ${accessToken}`,
@@ -2024,7 +2031,7 @@ const StaffDashboard = () => {
       const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
       if (isEditMode) {
         await axios.patch(
-          `${baseUrl}/accounts/user-documents/${staffDocEditTarget.documentId}/`,
+          `${baseUrl}/api/auth/user-documents/${staffDocEditTarget.documentId}/`,
           formData,
           {
             headers: {
@@ -2033,7 +2040,7 @@ const StaffDashboard = () => {
           }
         );
       } else {
-        await axios.post(`${baseUrl}/accounts/user-documents/`, formData, {
+        await axios.post(`${baseUrl}/api/auth/user-documents/`, formData, {
           headers: {
             Authorization: `Bearer ${accessToken}`,
           },
@@ -2105,7 +2112,7 @@ const StaffDashboard = () => {
     setStaffDocViewDeleting(true);
     try {
       const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-      await axios.delete(`${baseUrl}/accounts/user-documents/${currentDoc.documentId}/`, {
+      await axios.delete(`${baseUrl}/api/auth/user-documents/${currentDoc.documentId}/`, {
         headers: {
           Authorization: `Bearer ${accessToken}`,
         },

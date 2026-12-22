@@ -92,7 +92,7 @@ const extractApiErrorMessage = (responseData, fallback) => {
 };
 
 /**
- * Step 2 after Add Employee create — upload docs via /accounts/user-documents/
+ * Step 2 after Add Employee create — upload docs via /api/auth/user-documents/
  */
 const AddEmployeeDocumentsStep = ({
   employee,
@@ -120,15 +120,23 @@ const AddEmployeeDocumentsStep = ({
     setIsLoading(true);
     try {
       const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-      const response = await axios.get(`${baseUrl}/accounts/user-documents/`, {
-        params: { user: employee.id },
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      const rawList = Array.isArray(response.data)
-        ? response.data
-        : Array.isArray(response.data?.results)
-          ? response.data.results
-          : [];
+      const rawList = [];
+      let page = 1;
+      let hasMore = true;
+      while (hasMore && page <= 20) {
+        const response = await axios.get(`${baseUrl}/api/auth/user-documents/`, {
+          params: { user: employee.id, page, page_size: 100 },
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        const pageItems = Array.isArray(response.data)
+          ? response.data
+          : Array.isArray(response.data?.results)
+            ? response.data.results
+            : [];
+        rawList.push(...pageItems);
+        hasMore = Boolean(response.data?.next) && pageItems.length > 0;
+        page += 1;
+      }
       setDocs(rawList.map(normalizeDocEntry).filter(Boolean));
     } catch (error) {
       const message = extractApiErrorMessage(
@@ -207,7 +215,7 @@ const AddEmployeeDocumentsStep = ({
       }
 
       const baseUrl = `${import.meta.env.VITE_BASEURL_CARE}`.replace(/\/$/, '');
-      await axios.post(`${baseUrl}/accounts/user-documents/`, formData, {
+      await axios.post(`${baseUrl}/api/auth/user-documents/`, formData, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
 
