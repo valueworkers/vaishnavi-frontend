@@ -10,6 +10,9 @@ import {
   getMonthEndResourceInvoice,
   issueMonthEndResourceInvoice,
   voidResourceInvoice,
+  addResourceInvoicePayment,
+  downloadCatalogResourcesBulkImportTemplate,
+  importCatalogResourcesBulk,
   listCatalogResourcesDropdown,
   listPatientResources,
   listResourceVariants,
@@ -31,6 +34,16 @@ import InvoiceDocumentPreview from '../wix-ui/InvoiceDocumentPreview'
 import { EmptyState, ErrorState, LoadingState } from '../wix-ui/PageState'
 
 const ORG_NAME = 'Vaishnavi Medicare'
+
+const RESOURCE_PAYMENT_METHODS = [
+  { value: 'CASH', label: 'Cash' },
+  { value: 'UPI', label: 'UPI' },
+  { value: 'CARD', label: 'Card' },
+  { value: 'BANK', label: 'Bank' },
+  { value: 'CHEQUE', label: 'Cheque' },
+]
+
+const EMPTY_PAYMENT_FORM = { amount: '', method: 'UPI', reference: '' }
 
 function todayISO() {
   return new Date().toISOString().slice(0, 10)
@@ -156,25 +169,6 @@ const EMPTY_MAP = {
 const DAILY_LS_ORDER = 'resourceBooking_daily_columnOrder'
 const DAILY_LS_VIS = 'resourceBooking_daily_columnVisibility'
 
-/** Import template headers (API wiring pending). Match create patient-resource fields. */
-const IMPORT_EXCEL_HEADERS = [
-  'Patient ID*',
-  'Date* (YYYY-MM-DD)',
-  'Resource ID*',
-  'Variant ID',
-  'Qty*',
-  'UOM',
-  'Unit price*',
-  'Disc %',
-  'GST %',
-  'CGST %',
-  'SGST %',
-  'IGST %',
-  'HSN/SAC',
-  'Specification',
-  'Description',
-]
-
 const IMPORT_EXCEL_ACCEPT =
   '.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'
 
@@ -184,17 +178,6 @@ function isResourceImportExcelFile(file) {
   const type = String(file.type || '')
   if (/\.(xlsx|xls)$/i.test(name)) return true
   return type.includes('sheet') || type.includes('excel') || type === 'application/vnd.ms-excel'
-}
-
-function downloadResourceImportTemplate() {
-  const sheet = XLSX.utils.aoa_to_sheet([
-    IMPORT_EXCEL_HEADERS,
-    ['2381', todayISO(), '1', '1', '1', 'PCS', '400.00', '0', '5', '2.5', '2.5', '0', '9993', '', ''],
-  ])
-  sheet['!cols'] = IMPORT_EXCEL_HEADERS.map((h) => ({ wch: Math.max(12, String(h).length + 2) }))
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, sheet, 'Import mappings')
-  XLSX.writeFile(workbook, 'resource-booking-import-template.xlsx')
 }
 
 /** Patient-resources list columns (API fields + actions). */
@@ -535,6 +518,8 @@ export default function ResourceBooking() {
   const [importFile, setImportFile] = useState(null)
   const [importError, setImportError] = useState('')
   const [importInfo, setImportInfo] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false)
   const importFileRef = useRef(null)
   const dailyChooserRef = useRef(null)
   const [invoiceLoading, setInvoiceLoading] = useState(false)
@@ -542,6 +527,10 @@ export default function ResourceBooking() {
   const [issuing, setIssuing] = useState(false)
   const [voiding, setVoiding] = useState(false)
   const [voidConfirmOpen, setVoidConfirmOpen] = useState(false)
+  const [paymentOpen, setPaymentOpen] = useState(false)
+  const [paying, setPaying] = useState(false)
+  const [paymentForm, setPaymentForm] = useState(EMPTY_PAYMENT_FORM)
+  const [paymentError, setPaymentError] = useState('')
   const [invColumnOrder, setInvColumnOrder] = useState(loadInvColumnOrder)
   const [invColumnVisibility, setInvColumnVisibility] = useState(loadInvColumnVisibility)
   const [showInvColumnChooser, setShowInvColumnChooser] = useState(false)
@@ -876,12 +865,13 @@ export default function ResourceBooking() {
   }, [])
 
   const closeImportModal = useCallback(() => {
+    if (importing) return
     setImportOpen(false)
     setImportFile(null)
     setImportError('')
     setImportInfo('')
     if (importFileRef.current) importFileRef.current.value = ''
-  }, [])
+  }, [importing])
 
   const onImportFilePick = useCallback((e) => {
     const next = e.target.files?.[0] || null
@@ -900,17 +890,49 @@ export default function ResourceBooking() {
     setImportFile(next)
   }, [])
 
-  const onImportExcel = useCallback(() => {
+  const onDownloadImportTemplate = useCallback(async () => {
+    setDownloadingTemplate(true)
+    setImportError('')
+    try {
+      await downloadCatalogResourcesBulkImportTemplate()
+    } catch (err) {
+      setImportError(friendlyCareResourcesError(err, 'Unable to download the template. Please try again.'))
+    } finally {
+      setDownloadingTemplate(false)
+    }
+  }, [])
+
+  const onImportExcel = useCallback(async () => {
     if (!importFile) {
       setImportError('Choose an Excel file to import.')
       return
     }
+    setImporting(true)
     setImportError('')
-    // API endpoint still in progress — UI only for now.
-    setImportInfo(
-      'Import API is still in progress. Your file is ready in the UI; upload will be wired when the endpoint is available.'
-    )
-  }, [importFile])
+    setImportInfo('')
+    try {
+      const data = await importCatalogResourcesBulk({
+        file: importFile,
+        importUsage: true,
+        dryRun: false,
+      })
+      const created = data?.created ?? data?.imported ?? data?.success_count
+      const failed = data?.failed ?? data?.error_count
+      const summary =
+        created != null || failed != null
+          ? `Imported ${created ?? 0} row(s)${failed ? `, ${failed} failed` : ''}.`
+          : 'Excel import completed.'
+      setBanner({ type: 'success', text: summary })
+      setImportOpen(false)
+      setImportFile(null)
+      if (importFileRef.current) importFileRef.current.value = ''
+      await loadMapsForDate(filterDate)
+    } catch (err) {
+      setImportError(friendlyCareResourcesError(err, 'Could not import the Excel file.'))
+    } finally {
+      setImporting(false)
+    }
+  }, [importFile, filterDate, loadMapsForDate])
 
   const searchPatients = useCallback(async (q) => {
     setPatientSearch(q)
@@ -1345,6 +1367,16 @@ export default function ResourceBooking() {
   const invoiceStatus = String(invoiceData?.status || '').toUpperCase()
   const invoiceAlreadyVoided =
     invoiceStatus === 'VOID' || invoiceStatus === 'VOIDED' || invoiceStatus === 'CANCELLED'
+  const invoiceRemaining = Number(
+    invoiceData?.remaining_amount ??
+      (Number(invoiceTotal) || 0) - (Number(invoiceData?.paid_amount) || 0)
+  )
+  const canRecordPayment =
+    invoiceRecordId != null &&
+    invoiceRecordId !== '' &&
+    !invoiceAlreadyVoided &&
+    Number.isFinite(invoiceRemaining) &&
+    invoiceRemaining > 0
 
   const onVoidMonthEnd = async () => {
     if (invoiceRecordId == null || invoiceRecordId === '') {
@@ -1363,6 +1395,64 @@ export default function ResourceBooking() {
       setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not void invoice.') })
     } finally {
       setVoiding(false)
+    }
+  }
+
+  const openRecordPayment = () => {
+    if (!canRecordPayment) {
+      setBanner({
+        type: 'error',
+        text: invoiceAlreadyVoided
+          ? 'This invoice is voided and cannot take a payment.'
+          : 'Issue the invoice first, then record a payment against the remaining amount.',
+      })
+      return
+    }
+    setPaymentForm({
+      amount: invoiceRemaining.toFixed(2),
+      method: 'UPI',
+      reference: '',
+    })
+    setPaymentError('')
+    setPaymentOpen(true)
+  }
+
+  const closeRecordPayment = () => {
+    if (paying) return
+    setPaymentOpen(false)
+    setPaymentError('')
+  }
+
+  const onRecordPayment = async () => {
+    if (!canRecordPayment) return
+    const amount = Number(paymentForm.amount)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setPaymentError('Enter a payment amount greater than zero.')
+      return
+    }
+    if (amount - invoiceRemaining > 0.009) {
+      setPaymentError(`Amount cannot exceed the remaining ${money(invoiceRemaining)}.`)
+      return
+    }
+    if (!String(paymentForm.method || '').trim()) {
+      setPaymentError('Select a payment method.')
+      return
+    }
+    setPaying(true)
+    setPaymentError('')
+    try {
+      await addResourceInvoicePayment(invoiceRecordId, {
+        amount,
+        method: paymentForm.method,
+        reference: paymentForm.reference,
+      })
+      setPaymentOpen(false)
+      setBanner({ type: 'success', text: 'Payment recorded.' })
+      await loadMonthEndInvoice()
+    } catch (err) {
+      setPaymentError(friendlyCareResourcesError(err, 'Could not record payment.'))
+    } finally {
+      setPaying(false)
     }
   }
 
@@ -1826,6 +1916,14 @@ export default function ResourceBooking() {
             >
               {voiding ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               Void
+            </button>
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={!canRecordPayment || issuing || voiding || paying}
+              onClick={openRecordPayment}
+            >
+              Record payment
             </button>
             <button type="button" className={btnSecondary} disabled={!invoicePatient || !invoiceLines.length} onClick={openPdfEditor}>
               PDF
@@ -2332,53 +2430,44 @@ export default function ResourceBooking() {
         open={importOpen}
         onClose={closeImportModal}
         title="Import from Excel"
-        description="Upload daily resource mappings from an Excel file. Import API is still in progress."
+        description="Download the catalog template, fill daily resource usage, then upload the Excel file."
         labelledBy="rb-import-excel-title"
         footer={
           <>
-            <button type="button" className={btnSecondary} onClick={closeImportModal}>
+            <button type="button" className={btnSecondary} onClick={closeImportModal} disabled={importing}>
               Close
             </button>
             <button
               type="button"
               className={`${btnPrimary} inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50`}
               onClick={onImportExcel}
-              disabled={!importFile}
+              disabled={!importFile || importing}
             >
-              <FiUpload className="h-3.5 w-3.5" aria-hidden />
-              Import
+              {importing ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <FiUpload className="h-3.5 w-3.5" aria-hidden />}
+              {importing ? 'Importing…' : 'Import'}
             </button>
           </>
         }
       >
         <div className="space-y-3">
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
-            Import endpoint is in progress. You can download the template and pick a file now; upload will be
-            connected when the API is ready.
-          </div>
           <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2">
             <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
               Required columns
             </p>
             <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
-              <li>• Patient ID*, Date* (YYYY-MM-DD), Resource ID* (CARE catalog PK), Qty*, Unit price*</li>
-              <li>• Optional: Variant ID, UOM, Disc %, GST / CGST / SGST / IGST %, HSN/SAC, Specification, Description</li>
+              <li>• Download the template first and keep its column headers</li>
               <li>• Resource / Variant IDs must be integer catalog PKs (not Wix UUIDs)</li>
+              <li>• Imported rows appear in Daily mapping after a successful upload</li>
             </ul>
           </div>
           <button
             type="button"
-            onClick={() => {
-              try {
-                downloadResourceImportTemplate()
-                setImportError('')
-              } catch {
-                setImportError('Unable to download the template. Please try again.')
-              }
-            }}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+            onClick={onDownloadImportTemplate}
+            disabled={downloadingTemplate || importing}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Download Excel template
+            {downloadingTemplate ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+            {downloadingTemplate ? 'Downloading…' : 'Download Excel template'}
           </button>
           <div>
             <label htmlFor="rb-import-excel-file" className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-600">
@@ -2390,7 +2479,8 @@ export default function ResourceBooking() {
               type="file"
               accept={IMPORT_EXCEL_ACCEPT}
               onChange={onImportFilePick}
-              className="block w-full cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-indigo-600 file:px-2 file:py-1 file:text-[11px] file:font-semibold file:text-white hover:file:bg-indigo-700"
+              disabled={importing}
+              className="block w-full cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-indigo-600 file:px-2 file:py-1 file:text-[11px] file:font-semibold file:text-white hover:file:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
             />
             {importFile ? (
               <p className="mt-1 truncate text-[11px] text-slate-600" title={importFile.name}>
@@ -2415,7 +2505,7 @@ export default function ResourceBooking() {
 
       <Modal
         open={pdfOpen}
-        onClose={() => setPdfOpen(false)}
+        onClose={() => !paymentOpen && setPdfOpen(false)}
         title="Invoice PDF editor"
         size="full"
         footer={
@@ -2488,7 +2578,12 @@ export default function ResourceBooking() {
               <a className={btnGhost} href={`mailto:${SITE_EMAIL}?subject=${encodeURIComponent(pdfDraft.invoiceNumber || 'Invoice')}`}>
                 Email
               </a>
-              <button type="button" className={btnGhost} onClick={() => window.alert('Payment recording will be available when the inventory API ships.')}>
+              <button
+                type="button"
+                className={btnGhost}
+                disabled={!canRecordPayment || paying}
+                onClick={openRecordPayment}
+              >
                 Record payment
               </button>
             </div>
@@ -2632,6 +2727,89 @@ export default function ResourceBooking() {
               />
             </div>
           </div>
+        </div>
+      </Modal>
+      <Modal
+        open={paymentOpen}
+        onClose={closeRecordPayment}
+        title="Record payment"
+        description={
+          invoiceData?.invoice_number
+            ? `Invoice ${invoiceData.invoice_number} · remaining ${money(invoiceRemaining)}`
+            : `Remaining ${money(invoiceRemaining)}`
+        }
+        labelledBy="rb-record-payment-title"
+        footer={
+          <>
+            <button type="button" className={btnSecondary} disabled={paying} onClick={closeRecordPayment}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className={`${btnPrimary} inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50`}
+              disabled={paying}
+              onClick={onRecordPayment}
+            >
+              {paying ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+              {paying ? 'Saving…' : 'Record payment'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div>
+            <label className={labelClass} htmlFor="rb-pay-amount">
+              Amount
+            </label>
+            <input
+              id="rb-pay-amount"
+              type="number"
+              min="0.01"
+              step="0.01"
+              inputMode="decimal"
+              className={fieldClass}
+              value={paymentForm.amount}
+              onChange={(e) => setPaymentForm((prev) => ({ ...prev, amount: e.target.value }))}
+              disabled={paying}
+            />
+          </div>
+          <div>
+            <label className={labelClass} htmlFor="rb-pay-method">
+              Method
+            </label>
+            <select
+              id="rb-pay-method"
+              className={fieldClass}
+              value={paymentForm.method}
+              onChange={(e) => setPaymentForm((prev) => ({ ...prev, method: e.target.value }))}
+              disabled={paying}
+            >
+              {RESOURCE_PAYMENT_METHODS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className={labelClass} htmlFor="rb-pay-reference">
+              Reference
+            </label>
+            <input
+              id="rb-pay-reference"
+              type="text"
+              className={fieldClass}
+              value={paymentForm.reference}
+              onChange={(e) => setPaymentForm((prev) => ({ ...prev, reference: e.target.value }))}
+              disabled={paying}
+              autoComplete="off"
+            />
+          </div>
+          {paymentError ? (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2" role="alert">
+              <p className="text-xs font-medium text-rose-700">{paymentError}</p>
+            </div>
+          ) : null}
         </div>
       </Modal>
       <ConfirmDialog

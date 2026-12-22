@@ -166,9 +166,16 @@ function normalizeMapping(m) {
 
 function friendly(err, fallback) {
   const data = err?.response?.data
+  const rowErrors = Array.isArray(data?.errors)
+    ? data.errors
+        .map((item) => (typeof item === 'string' ? item : item?.message || item?.detail || ''))
+        .filter(Boolean)
+        .join(' ')
+    : ''
   const raw =
     (typeof data?.detail === 'string' && data.detail) ||
     (typeof data?.message === 'string' && data.message) ||
+    rowErrors ||
     (typeof data === 'string' && data) ||
     err?.message ||
     ''
@@ -254,6 +261,99 @@ export async function deleteCatalogResource(id) {
   await axios.delete(`${base()}/api/catalog/resources/${id}/`, {
     headers: authHeaders(),
   })
+}
+
+async function blobErrorText(blob) {
+  if (!(blob instanceof Blob)) return ''
+  try {
+    const text = await blob.text()
+    const json = JSON.parse(text)
+    return (
+      (typeof json?.detail === 'string' && json.detail) ||
+      (typeof json?.message === 'string' && json.message) ||
+      ''
+    )
+  } catch {
+    return ''
+  }
+}
+
+function filenameFromDisposition(header, fallback) {
+  const raw = String(header || '')
+  const utf = /filename\*=UTF-8''([^;]+)/i.exec(raw)
+  if (utf?.[1]) {
+    try {
+      return decodeURIComponent(utf[1].replace(/"/g, '').trim())
+    } catch {
+      /* use fallback match */
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(raw)
+  return (plain?.[1] || fallback).trim()
+}
+
+/** GET /api/catalog/resources/bulk-import-template/ — Excel template download. */
+export async function downloadCatalogResourcesBulkImportTemplate() {
+  try {
+    const response = await axios.get(`${base()}/api/catalog/resources/bulk-import-template/`, {
+      headers: authHeaders({
+        Accept: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      responseType: 'blob',
+    })
+    const blob = response.data
+    const type = String(blob?.type || response.headers?.['content-type'] || '')
+    if (type.includes('application/json')) {
+      const message = await blobErrorText(blob)
+      throw new Error(message || 'Could not download the import template.')
+    }
+    const filename = filenameFromDisposition(
+      response.headers?.['content-disposition'],
+      'resource-bulk-import-template.xlsx'
+    )
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+  } catch (err) {
+    const blobMessage = await blobErrorText(err?.response?.data)
+    if (blobMessage) {
+      const wrapped = new Error(blobMessage)
+      wrapped.response = err.response
+      throw wrapped
+    }
+    throw err
+  }
+}
+
+/**
+ * POST /api/catalog/resources/bulk-import/
+ * multipart: file, import_usage, dry_run; optional venue, service, category
+ */
+export async function importCatalogResourcesBulk({
+  file,
+  importUsage = true,
+  dryRun = false,
+  venue,
+  service,
+  category,
+} = {}) {
+  if (!file) throw new Error('Choose an Excel file to import.')
+  const form = new FormData()
+  form.append('file', file)
+  form.append('import_usage', importUsage ? 'true' : 'false')
+  form.append('dry_run', dryRun ? 'true' : 'false')
+  if (venue != null && venue !== '') form.append('venue', String(venue))
+  if (service != null && service !== '') form.append('service', String(service))
+  if (category != null && category !== '') form.append('category', String(category))
+  const { data } = await axios.post(`${base()}/api/catalog/resources/bulk-import/`, form, {
+    headers: authHeaders(),
+  })
+  return data
 }
 
 /**
@@ -623,6 +723,23 @@ export async function voidResourceInvoice(invoiceId) {
   const { data } = await axios.post(
     `${base()}/api/billing/resource-invoices/${invoiceId}/void/`,
     {},
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return data
+}
+
+/** POST /api/billing/resource-invoices/{id}/add_payment/ */
+export async function addResourceInvoicePayment(invoiceId, { amount, method, reference } = {}) {
+  if (invoiceId == null || invoiceId === '') {
+    throw new Error('Invoice id is required to record payment.')
+  }
+  const { data } = await axios.post(
+    `${base()}/api/billing/resource-invoices/${invoiceId}/add_payment/`,
+    {
+      amount: money2(amount),
+      method: String(method || '').trim(),
+      reference: String(reference || '').trim(),
+    },
     { headers: authHeaders({ 'Content-Type': 'application/json' }) }
   )
   return data
