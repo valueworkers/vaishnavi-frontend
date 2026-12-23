@@ -158,6 +158,15 @@ function normalizeMapping(m) {
     invoice: m.invoice ?? null,
     invoice_number: m.invoice_number || '',
     invoice_status: m.invoice_status || '',
+    patientPhone:
+      patient?.phone ||
+      patient?.mobile_number ||
+      patient?.patient_phone ||
+      patient?.patient_phone_number ||
+      m.patient_phone ||
+      m.patient_phone_number ||
+      m.phone ||
+      '',
     line_type: m.line_type || 'resource',
     position: m.position ?? '',
     createdAt: m.created_at || m.createdAt || '',
@@ -724,6 +733,47 @@ export async function voidResourceInvoice(invoiceId) {
     `${base()}/api/billing/resource-invoices/${invoiceId}/void/`,
     {},
     { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return data
+}
+
+/** GET /api/billing/resource-invoices/{id}/ */
+export async function getResourceInvoice(invoiceId) {
+  if (invoiceId == null || invoiceId === '') {
+    throw new Error('Invoice id is required.')
+  }
+  const { data } = await axios.get(`${base()}/api/billing/resource-invoices/${invoiceId}/`, {
+    headers: authHeaders(),
+  })
+  return data?.data || data
+}
+
+/** GET /api/billing/patients/{id}/ — used to resolve the WhatsApp recipient phone. */
+export async function getBillingPatient(patientId) {
+  if (patientId == null || patientId === '') {
+    throw new Error('Patient id is required.')
+  }
+  const { data } = await axios.get(`${base()}/api/billing/patients/${patientId}/`, {
+    headers: authHeaders(),
+  })
+  return data?.data || data
+}
+
+/** POST /api/billing/resource-invoices/{id}/send-whatsapp/ multipart phone + PDF file. */
+export async function sendResourceInvoiceWhatsApp(invoiceId, { phone, file } = {}) {
+  if (invoiceId == null || invoiceId === '') {
+    throw new Error('Invoice id is required to send WhatsApp.')
+  }
+  if (!file) {
+    throw new Error('Invoice PDF is required to send WhatsApp.')
+  }
+  const form = new FormData()
+  form.append('phone', String(phone || '').trim())
+  form.append('file', file, file.name || 'invoice.pdf')
+  const { data } = await axios.post(
+    `${base()}/api/billing/resource-invoices/${invoiceId}/send-whatsapp/`,
+    form,
+    { headers: authHeaders() }
   )
   return data
 }

@@ -11,6 +11,9 @@ import {
   issueMonthEndResourceInvoice,
   voidResourceInvoice,
   addResourceInvoicePayment,
+  sendResourceInvoiceWhatsApp,
+  getBillingPatient,
+  getResourceInvoice,
   downloadCatalogResourcesBulkImportTemplate,
   importCatalogResourcesBulk,
   listCatalogResourcesDropdown,
@@ -24,6 +27,7 @@ import {
   openResourceInvoicePrint,
   RESOURCE_INVOICE_PRINT_COLUMNS,
 } from '../../utils/resourceInvoicePrint'
+import { buildMonthEndInvoicePdfFile } from '../../utils/resourceWhatsAppPdf'
 import { btnGhost, btnPrimary, btnSecondary, fieldClass, labelClass } from '../../utils/ui'
 import PageHeader from '../wix-ui/PageHeader'
 import StatusBanner from '../wix-ui/StatusBanner'
@@ -53,6 +57,17 @@ function monthValue(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
+function plainText(value) {
+  if (value == null || value === '') return ''
+  if (Array.isArray(value)) return value.map(plainText).filter(Boolean).join(', ')
+  if (typeof value === 'object') {
+    return plainText(
+      value.address || value.locality || value.name || value.label || value.title || value.full_name || ''
+    )
+  }
+  return String(value)
+}
+
 function monthEndDate(ym) {
   const [y, m] = String(ym).split('-').map(Number)
   const last = new Date(y, m, 0)
@@ -61,6 +76,28 @@ function monthEndDate(ym) {
 
 function money(n) {
   return `₹${(Number(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+}
+
+function indianMobileDigits(value) {
+  const digits = String(value || '').replace(/\D/g, '')
+  if (digits.length === 10) return digits
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1)
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2)
+  return ''
+}
+
+function pickPhone(...values) {
+  for (const value of values) {
+    const digits = indianMobileDigits(value)
+    if (digits) return digits
+  }
+  return ''
+}
+
+function resolveInvoiceId(value) {
+  if (value == null || value === '') return null
+  if (typeof value === 'object') return value.id ?? value.invoice_id ?? value.invoice ?? null
+  return value
 }
 
 function patientFullName(p) {
@@ -514,6 +551,14 @@ export default function ResourceBooking() {
   const [dailyExportError, setDailyExportError] = useState('')
   const [selectedDailyId, setSelectedDailyId] = useState(null)
   const [dailyShareInfo, setDailyShareInfo] = useState('')
+  const [whatsAppOpen, setWhatsAppOpen] = useState(false)
+  const [whatsAppPhone, setWhatsAppPhone] = useState('')
+  const [whatsAppInvoiceId, setWhatsAppInvoiceId] = useState(null)
+  const [whatsAppError, setWhatsAppError] = useState('')
+  const [whatsAppSending, setWhatsAppSending] = useState(false)
+  const [whatsAppSource, setWhatsAppSource] = useState('daily')
+  const [whatsAppFile, setWhatsAppFile] = useState(null)
+  const selectedDailyIdRef = useRef(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importFile, setImportFile] = useState(null)
   const [importError, setImportError] = useState('')
@@ -611,10 +656,14 @@ export default function ResourceBooking() {
       const data = await listPatientResources({ page: 1, pageSize: 100, date, ordering: '-date' })
       setMaps(data.results || [])
       setSelectedDailyId(null)
+      selectedDailyIdRef.current = null
+      setWhatsAppFile(null)
       setDailyShareInfo('')
     } catch (err) {
       setMaps([])
       setSelectedDailyId(null)
+      selectedDailyIdRef.current = null
+      setWhatsAppFile(null)
       setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load mappings.') })
     } finally {
       setMapsLoading(false)
@@ -1298,9 +1347,8 @@ export default function ResourceBooking() {
     setPdfOpen(true)
   }
 
-  const printMonthEndInvoice = useCallback(() => {
-    if (!invoicePatient || !invoiceLines.length) return
-    const opened = openResourceInvoicePrint({
+  const monthEndPrintOptions = useCallback(
+    () => ({
       org: {
         name: pdfDraft.orgName,
         logoUrl: pdfDraft.logoUrl,
@@ -1340,11 +1388,17 @@ export default function ResourceBooking() {
       notes: pdfDraft.notes,
       terms: pdfDraft.terms,
       statusLabel: 'Resource booking invoice',
-    })
+    }),
+    [invoicePatient, invoiceLines, pdfDraft, invoiceData, invoiceMonth, invoiceTotal]
+  )
+
+  const printMonthEndInvoice = useCallback(() => {
+    if (!invoicePatient || !invoiceLines.length) return
+    const opened = openResourceInvoicePrint(monthEndPrintOptions())
     if (!opened) {
       setInvExportError('Unable to open print window. Please allow popups for this site.')
     }
-  }, [invoicePatient, invoiceLines, pdfDraft, invoiceData, invoiceMonth, invoiceTotal])
+  }, [invoicePatient, invoiceLines, monthEndPrintOptions])
 
   const onIssueMonthEnd = async () => {
     if (!invoicePatient?.id || !invoiceMonth) return
@@ -1377,6 +1431,254 @@ export default function ResourceBooking() {
     !invoiceAlreadyVoided &&
     Number.isFinite(invoiceRemaining) &&
     invoiceRemaining > 0
+
+  const closeWhatsAppModal = () => {
+    if (whatsAppSending) return
+    setWhatsAppOpen(false)
+    setWhatsAppError('')
+    setWhatsAppFile(null)
+  }
+
+  const resolveRecipientPhone = async (phoneHint, patientId) => {
+    const known = pickPhone(phoneHint)
+    if (known) return known
+    if (patientId == null || patientId === '') return ''
+    try {
+      const patient = await getBillingPatient(patientId)
+      return pickPhone(
+        patient?.phone,
+        patient?.mobile_number,
+        patient?.patient_phone,
+        patient?.patient_phone_number
+      )
+    } catch {
+      return ''
+    }
+  }
+
+  const openWhatsAppSend = async ({ invoiceId, phoneHint, patientId, source, voided }) => {
+    if (invoiceId == null || invoiceId === '') {
+      const message = 'Issue the month-end invoice first, then send it on WhatsApp.'
+      if (source === 'daily') setDailyExportError(message)
+      else setBanner({ type: 'error', text: message })
+      return
+    }
+    if (voided) {
+      const message = 'This invoice is voided and cannot be sent on WhatsApp.'
+      if (source === 'daily') setDailyExportError(message)
+      else setBanner({ type: 'error', text: message })
+      return
+    }
+    if (source === 'daily') {
+      setDailyExportError('')
+      setDailyShareInfo('')
+    }
+    setWhatsAppSource(source)
+    setWhatsAppInvoiceId(invoiceId)
+    setWhatsAppError('')
+    setWhatsAppPhone('')
+    setWhatsAppOpen(true)
+    const phone = await resolveRecipientPhone(phoneHint, patientId)
+    setWhatsAppPhone(phone)
+  }
+
+  const openDailyWhatsApp = async () => {
+    if (selectedDailyId == null) {
+      setDailyShareInfo('')
+      setDailyExportError('Select one mapping row, then share on WhatsApp.')
+      return
+    }
+    const row = dailyRows.find((item) => String(item.id) === String(selectedDailyId))
+    if (!row) {
+      setDailyExportError('Select one mapping row, then share on WhatsApp.')
+      return
+    }
+    const status = String(row.invoice_status || '').toUpperCase()
+    await openWhatsAppSend({
+      invoiceId: resolveInvoiceId(row.invoice),
+      phoneHint: row.patientPhone,
+      patientId: row.patientId || row.patient,
+      source: 'daily',
+      voided: status === 'VOID' || status === 'VOIDED' || status === 'CANCELLED',
+    })
+  }
+
+  const openInvoiceWhatsApp = async () => {
+    try {
+      const file = await buildMonthEndInvoicePdfFile(monthEndPrintOptions())
+      setWhatsAppFile(file)
+    } catch {
+      setWhatsAppFile(null)
+    }
+    await openWhatsAppSend({
+      invoiceId: resolveInvoiceId(invoiceRecordId),
+      phoneHint: pickPhone(
+        invoiceData?.patient_phone_number,
+        invoiceData?.patient_phone,
+        invoiceData?.buyer_phone,
+        invoicePatient?.phone,
+        invoicePatient?.mobile_number,
+        invoicePatient?.patient_phone
+      ),
+      patientId: invoicePatient?.id || invoiceData?.patient,
+      source: 'invoice',
+      voided: invoiceAlreadyVoided,
+    })
+  }
+
+  const dailyMonthEndPrintOptions = (invoice, row) => {
+    const data = invoice && typeof invoice === 'object' ? invoice : {}
+    const rawItems = [data.items, data.invoice_items, data.lines].find(
+      (list) => Array.isArray(list) && list.length
+    )
+    const sourceLines = rawItems || (row ? [row] : [])
+    const lines = sourceLines.map((it, idx) => {
+      const qty = Number(it.quantity ?? it.qty) || 0
+      const rate = Number(it.unit_price ?? it.rate) || 0
+      const amount = Number(it.amount ?? it.total ?? qty * rate) || 0
+      const variantLabel = plainText(it.resource_variant_label || it.specification || '')
+      return {
+        ...it,
+        id: it.id || `line-${idx}`,
+        date: plainText(it.date || row?.date || '').slice(0, 10),
+        resource_name: plainText(it.resource_name || it.resourceName || it.itemName || it.description || 'Item'),
+        itemName: plainText(it.description || it.resource_name || it.itemName || it.name || 'Item'),
+        resource_variant_label: variantLabel,
+        variantLabel,
+        specification: plainText(it.specification || variantLabel),
+        description: plainText(it.description || ''),
+        hsn_sac: plainText(it.hsn_sac || '9993'),
+        quantity: it.quantity ?? qty,
+        qty,
+        uom: plainText(it.uom || 'PCS'),
+        unit_price: rate,
+        rate,
+        gst_rate: Number(it.gst_rate ?? it.gstRate) || 0,
+        taxable_value: Number(it.taxable_value) || 0,
+        amount,
+      }
+    })
+    const sum = (key) => lines.reduce((total, line) => total + (Number(line[key]) || 0), 0)
+    const totalAmount =
+      data.total_amount != null
+        ? Number(data.total_amount) || 0
+        : data.total != null
+          ? Number(data.total) || 0
+          : sum('amount')
+    const periodStart = plainText(data.billing_period?.period_start || data.period_start || '').slice(0, 10)
+    const periodEnd = plainText(data.billing_period?.period_end || data.period_end || '').slice(0, 10)
+    const billingMonth = (periodStart || plainText(row?.date || data.issue_date || '')).slice(0, 7)
+    const code = plainText(row?.patientCode || data.patient_code || data.patient || '')
+    const fallbackNumber = billingMonth
+      ? `RESINV-${billingMonth}-${code || 'invoice'}`
+      : 'Resource invoice'
+    return {
+      org: {
+        name: pdfDraft.orgName || ORG_NAME,
+        logoUrl: pdfDraft.logoUrl || '/logoVaishnavi.png',
+        email: pdfDraft.email || SITE_EMAIL,
+        phone: pdfDraft.phone || SITE_PHONE_DISPLAY,
+        gstin: pdfDraft.gstin || plainText(data.gstin),
+      },
+      invoice: {
+        number: plainText(data.invoice_number || row?.invoice_number || fallbackNumber),
+        date: plainText(data.issue_date || (billingMonth ? monthEndDate(billingMonth) : row?.date || '')).slice(0, 10),
+        due: plainText(data.due_date || (billingMonth ? monthEndDate(billingMonth) : '')).slice(0, 10),
+        status: plainText(data.status || row?.invoice_status || ''),
+        period: periodStart && periodEnd ? `${periodStart} → ${periodEnd}` : plainText(billingMonth),
+      },
+      billTo: {
+        name: plainText(data.patient_name || data.customer_name || row?.patient_name || row?.patientName || ''),
+        code,
+        email: plainText(data.buyer_email || ''),
+        address: plainText(data.address || ''),
+        state: plainText(data.state || ''),
+        state_code: plainText(data.state_code || ''),
+        gstin: plainText(data.gstin || ''),
+      },
+      lines,
+      columns: RESOURCE_INVOICE_PRINT_COLUMNS,
+      totals: {
+        subtotal: data.subtotal ?? sum('taxable_value'),
+        taxable_amount: data.taxable_amount ?? sum('taxable_value'),
+        cgst_amount: data.cgst_amount ?? sum('cgst_amount'),
+        sgst_amount: data.sgst_amount ?? sum('sgst_amount'),
+        igst_amount: data.igst_amount ?? sum('igst_amount'),
+        tax_amount: data.tax_amount ?? sum('cgst_amount') + sum('sgst_amount') + sum('igst_amount'),
+        paid_amount: data.paid_amount ?? 0,
+        remaining_amount:
+          data.remaining_amount ?? totalAmount - (Number(data.paid_amount) || 0),
+        total_amount: totalAmount,
+      },
+      notes: data.notes != null && data.notes !== '' ? plainText(data.notes) : pdfDraft.notes,
+      terms:
+        data.terms != null && data.terms !== ''
+          ? plainText(data.terms)
+          : pdfDraft.terms || 'Payment due on receipt.',
+      statusLabel: 'Resource booking invoice',
+    }
+  }
+
+  const prepareDailyWhatsAppFile = async (row) => {
+    if (!row?.id) return null
+    const invoiceId = resolveInvoiceId(row.invoice)
+    let invoice = null
+    if (invoiceId != null && invoiceId !== '') {
+      try {
+        invoice = await getResourceInvoice(invoiceId)
+      } catch {
+        invoice = null
+      }
+    }
+    const file = await buildMonthEndInvoicePdfFile(dailyMonthEndPrintOptions(invoice, row))
+    if (String(selectedDailyIdRef.current) === String(row.id)) setWhatsAppFile(file)
+    return file
+  }
+
+  const buildWhatsAppPdf = async () => {
+    if (whatsAppSource === 'invoice') {
+      return buildMonthEndInvoicePdfFile(monthEndPrintOptions())
+    }
+    const row = dailyRows.find((item) => String(item.id) === String(selectedDailyId))
+    let invoice = null
+    if (whatsAppInvoiceId != null && whatsAppInvoiceId !== '') {
+      try {
+        invoice = await getResourceInvoice(whatsAppInvoiceId)
+      } catch {
+        invoice = null
+      }
+    }
+    return buildMonthEndInvoicePdfFile(dailyMonthEndPrintOptions(invoice, row))
+  }
+
+  const submitWhatsApp = async () => {
+    const phone = indianMobileDigits(whatsAppPhone)
+    if (!phone) {
+      setWhatsAppError('Enter a valid 10-digit Indian mobile number.')
+      return
+    }
+    if (whatsAppInvoiceId == null || whatsAppInvoiceId === '') {
+      setWhatsAppError('Issue the month-end invoice first, then send it on WhatsApp.')
+      return
+    }
+    setWhatsAppSending(true)
+    setWhatsAppError('')
+    try {
+      const file = whatsAppFile || (await buildWhatsAppPdf())
+      setWhatsAppFile(file)
+      const result = await sendResourceInvoiceWhatsApp(whatsAppInvoiceId, { phone, file })
+      const sentTo = result?.phone || phone
+      const invoiceLabel = result?.invoice_number ? ` ${result.invoice_number}` : ''
+      const message = `Invoice${invoiceLabel} sent on WhatsApp to ${sentTo}.`
+      setWhatsAppOpen(false)
+      if (whatsAppSource === 'daily') setDailyShareInfo(message)
+      else setBanner({ type: 'success', text: message })
+    } catch (err) {
+      setWhatsAppError(friendlyCareResourcesError(err, 'Could not send the invoice on WhatsApp.'))
+    } finally {
+      setWhatsAppSending(false)
+    }
+  }
 
   const onVoidMonthEnd = async () => {
     if (invoiceRecordId == null || invoiceRecordId === '') {
@@ -1535,6 +1837,8 @@ export default function ResourceBooking() {
                   setFilterDate(e.target.value)
                   setDailyExportError('')
                   setSelectedDailyId(null)
+                  selectedDailyIdRef.current = null
+                  setWhatsAppFile(null)
                   setDailyShareInfo('')
                 }}
                 className={fieldClass}
@@ -1595,22 +1899,16 @@ export default function ResourceBooking() {
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  if (selectedDailyId == null) {
-                    setDailyShareInfo('')
-                    setDailyExportError('Select one mapping row, then share on WhatsApp.')
-                    return
-                  }
-                  setDailyExportError('')
-                  setDailyShareInfo(
-                    'WhatsApp share API is still in progress. The selected mapping is ready; send will be wired when the endpoint is available.'
-                  )
-                }}
-                disabled={mapsLoading || dailyRows.length === 0 || selectedDailyId == null}
+                onClick={openDailyWhatsApp}
+                disabled={mapsLoading || dailyRows.length === 0 || selectedDailyId == null || whatsAppSending}
                 className="inline-flex items-center gap-1 rounded-md border border-emerald-600 bg-emerald-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 aria-label="Share selected mapping on WhatsApp"
               >
-                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                {whatsAppSending && whatsAppSource === 'daily' ? (
+                  <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                )}
                 WhatsApp
               </button>
               <button
@@ -1646,7 +1944,7 @@ export default function ResourceBooking() {
             </div>
           ) : null}
           {dailyShareInfo ? (
-            <div className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800" role="status">
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800" role="status">
               {dailyShareInfo}
             </div>
           ) : null}
@@ -1755,12 +2053,19 @@ export default function ResourceBooking() {
                               name="rb-daily-share"
                               checked={selected}
                               onClick={() => {
-                                if (selected) setSelectedDailyId(null)
+                                if (selected) {
+                                  selectedDailyIdRef.current = null
+                                  setSelectedDailyId(null)
+                                  setWhatsAppFile(null)
+                                }
                               }}
                               onChange={() => {
+                                selectedDailyIdRef.current = row.id
                                 setSelectedDailyId(row.id)
                                 setDailyExportError('')
                                 setDailyShareInfo('')
+                                setWhatsAppFile(null)
+                                prepareDailyWhatsAppFile(row).catch(() => setWhatsAppFile(null))
                               }}
                               className="h-3.5 w-3.5 accent-indigo-600"
                               aria-label={
@@ -2505,7 +2810,7 @@ export default function ResourceBooking() {
 
       <Modal
         open={pdfOpen}
-        onClose={() => !paymentOpen && setPdfOpen(false)}
+        onClose={() => !paymentOpen && !whatsAppOpen && setPdfOpen(false)}
         title="Invoice PDF editor"
         size="full"
         footer={
@@ -2566,15 +2871,19 @@ export default function ResourceBooking() {
               statusLabel="Resource booking invoice"
             />
             <div className="mt-3 flex flex-wrap gap-2">
-              <a
+              <button
+                type="button"
                 className={btnGhost}
-                href={`https://wa.me/?text=${encodeURIComponent(`Invoice ${pdfDraft.invoiceNumber} total ${money(invoiceTotal)}`)}`}
-                target="_blank"
-                rel="noreferrer"
+                disabled={!invoiceRecordId || invoiceAlreadyVoided || whatsAppSending}
+                onClick={openInvoiceWhatsApp}
               >
-                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                {whatsAppSending && whatsAppSource === 'invoice' ? (
+                  <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                )}
                 WhatsApp
-              </a>
+              </button>
               <a className={btnGhost} href={`mailto:${SITE_EMAIL}?subject=${encodeURIComponent(pdfDraft.invoiceNumber || 'Invoice')}`}>
                 Email
               </a>
@@ -2727,6 +3036,64 @@ export default function ResourceBooking() {
               />
             </div>
           </div>
+        </div>
+      </Modal>
+      <Modal
+        open={whatsAppOpen}
+        onClose={closeWhatsAppModal}
+        title="Send invoice on WhatsApp"
+        description="A PDF of the selected mapping or invoice is attached and sent to this mobile number."
+        labelledBy="rb-whatsapp-title"
+        footer={
+          <>
+            <button type="button" className={btnSecondary} disabled={whatsAppSending} onClick={closeWhatsAppModal}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className={`${btnPrimary} inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50`}
+              disabled={whatsAppSending}
+              onClick={submitWhatsApp}
+            >
+              {whatsAppSending ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+              {whatsAppSending ? 'Sending…' : 'Send WhatsApp'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-2">
+          <label htmlFor="rb-whatsapp-phone" className={labelClass}>
+            Mobile number
+          </label>
+          <input
+            id="rb-whatsapp-phone"
+            type="tel"
+            inputMode="tel"
+            autoComplete="tel"
+            className={fieldClass}
+            value={whatsAppPhone}
+            onChange={(e) => {
+              setWhatsAppPhone(e.target.value)
+              setWhatsAppError('')
+            }}
+            placeholder="10-digit mobile"
+            disabled={whatsAppSending}
+            aria-invalid={Boolean(whatsAppError)}
+            aria-describedby={whatsAppError ? 'rb-whatsapp-error' : 'rb-whatsapp-help'}
+          />
+          <p id="rb-whatsapp-help" className="text-[11px] text-slate-500">
+            10-digit Indian number, with or without +91.
+            {whatsAppFile?.name ? ` Attached PDF: ${whatsAppFile.name}` : ' Preparing invoice PDF…'}
+          </p>
+          {whatsAppError ? (
+            <div
+              id="rb-whatsapp-error"
+              className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-700"
+              role="alert"
+            >
+              {whatsAppError}
+            </div>
+          ) : null}
         </div>
       </Modal>
       <Modal

@@ -29,26 +29,56 @@ const escapeHtml = (value) =>
  * Resolve Malleshwaram / Hegde Nagar from booking venue, locality, or location text.
  * Falls back to a short `locality` value when present.
  */
+const unwrapLocationText = (value) => {
+  if (value == null || value === '') return ''
+  if (Array.isArray(value)) {
+    return value.map(unwrapLocationText).filter(Boolean).join(', ')
+  }
+  if (typeof value === 'object') {
+    const label =
+      value.address ??
+      value.locality ??
+      value.name ??
+      value.label ??
+      value.title ??
+      value.full_name ??
+      null
+    return label != null ? unwrapLocationText(label) : ''
+  }
+  const text = String(value).trim()
+  if (!text || text === '[object Object]') return ''
+  if (
+    (text.startsWith('{') && text.endsWith('}')) ||
+    (text.startsWith('[') && text.endsWith(']'))
+  ) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object') return unwrapLocationText(parsed)
+    } catch {
+      return text
+    }
+  }
+  return text
+}
+
 const resolveBranchLocality = (booking = {}) => {
+  const locality = unwrapLocationText(booking.locality)
+  const address = unwrapLocationText(booking.address)
   const candidates = [
-    booking.locality,
-    booking.address,
-    booking.venue,
-    booking.location,
-    booking.location_locality,
-  ]
-    .filter((v) => v != null && String(v).trim() !== '')
-    .map((v) => String(v))
+    locality,
+    address,
+    unwrapLocationText(booking.venue),
+    unwrapLocationText(booking.location),
+    unwrapLocationText(booking.location_locality),
+  ].filter(Boolean)
 
   const haystack = candidates.join(' | ')
   for (const { label, pattern } of BRANCH_LOCALITY_PATTERNS) {
     if (pattern.test(haystack)) return label
   }
 
-  const locality = String(booking.locality || '').trim()
   if (locality && locality.length <= 40 && !/,/.test(locality)) return locality
 
-  const address = String(booking.address || '').trim()
   if (address && address.length <= 60) return address
 
   return locality || address || ''

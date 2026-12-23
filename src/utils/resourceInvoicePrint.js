@@ -1,4 +1,7 @@
 function escapeHtml(value) {
+  if (value && typeof value === 'object') {
+    value = value.address || value.locality || value.name || value.label || value.title || ''
+  }
   return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -85,7 +88,7 @@ function cellHtml(line, colId) {
  * Opens a clean print window with only the invoice (avoids modal/editor double pages + scroll cut-off).
  * Uses a fixed compact column set suitable for A4 portrait.
  */
-export function openResourceInvoicePrint({
+export function buildResourceInvoicePrintHtml({
   org = {},
   invoice = {},
   billTo = {},
@@ -337,6 +340,11 @@ export function openResourceInvoicePrint({
 </body>
 </html>`
 
+  return html
+}
+
+export function openResourceInvoicePrint(options = {}) {
+  const html = buildResourceInvoicePrintHtml(options)
   const printWindow = window.open('', '_blank', 'width=900,height=1100')
   if (!printWindow) return false
 

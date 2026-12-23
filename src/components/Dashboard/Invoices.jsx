@@ -3,6 +3,7 @@ import axios from 'axios'
 import { FiChevronDown, FiChevronUp, FiLoader, FiRefreshCw, FiSearch } from 'react-icons/fi'
 import * as XLSX from 'xlsx'
 import { openInvoiceDetailPdf } from '../../utils/invoiceDetailPdf'
+import { buildResourceWhatsAppPdfFile } from '../../utils/resourceWhatsAppPdf'
 
 const MONTH_OPTIONS = [
   { value: 1, label: 'January' },
@@ -96,11 +97,12 @@ const LONG_TEXT_COLUMNS = new Set([
 
 const digitsOnlyPhone = (value) => String(value ?? '').replace(/\D/g, '')
 
-/** §9.4 — strip non-digits; prefix 91 when missing. */
-const toWhatsAppDigits = (value) => {
+const indianMobileDigits = (value) => {
   const digits = digitsOnlyPhone(value)
-  if (!digits) return ''
-  return digits.startsWith('91') ? digits : `91${digits}`
+  if (digits.length === 10) return digits
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1)
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2)
+  return ''
 }
 
 const CELL_PAD = 'px-1.5 py-1 sm:px-2 sm:py-1.5'
@@ -261,6 +263,38 @@ const formatPaidDatesCell = (paidDates) => {
   return paidDates.map((date) => formatDateTime(date)).join('; ')
 }
 
+const unwrapLocationText = (value) => {
+  if (value == null || value === '') return ''
+  if (Array.isArray(value)) {
+    return value.map(unwrapLocationText).filter(Boolean).join(', ')
+  }
+  if (typeof value === 'object') {
+    const label =
+      value.address ??
+      value.locality ??
+      value.name ??
+      value.label ??
+      value.title ??
+      value.full_name ??
+      null
+    return label != null ? unwrapLocationText(label) : ''
+  }
+  const text = String(value).trim()
+  if (!text || text === '[object Object]') return ''
+  if (
+    (text.startsWith('{') && text.endsWith('}')) ||
+    (text.startsWith('[') && text.endsWith(']'))
+  ) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object') return unwrapLocationText(parsed)
+    } catch {
+      return text
+    }
+  }
+  return text
+}
+
 /** Flatten grouped GET /api/billing/invoices/ results into one table row per invoice. */
 const flattenBookingInvoiceResults = (results) => {
   if (!Array.isArray(results)) return []
@@ -285,17 +319,16 @@ const flattenBookingInvoiceResults = (results) => {
         group_total_paid: group.total_paid,
         group_total_balance: group.total_balance,
         booking_order_id: booking.order_id ?? null,
-        booking_venue: booking.venue ?? null,
-        booking_locality: (() => {
-          const locality = String(booking.locality ?? '').trim()
-          if (locality) return locality
-          const address = String(booking.address ?? '').trim()
-          return address || null
-        })(),
+        booking_venue: unwrapLocationText(booking.venue) || null,
+        booking_locality:
+          unwrapLocationText(booking.locality) ||
+          unwrapLocationText(booking.address) ||
+          unwrapLocationText(booking.location) ||
+          null,
         booking_location_type: booking.location_type ?? null,
         booking_service: booking.service ?? null,
         booking_package: booking.package ?? null,
-        booking_location: booking.location ?? null,
+        booking_location: unwrapLocationText(booking.location) || null,
         paid_date: extractPaidDates(invoice.payments),
       })
     }
@@ -443,30 +476,6 @@ const formatStatusLabel = (status) => {
   return readValue(status)
 }
 
-/** Prefill WhatsApp for invoice row — no API. Returns null if phone invalid. */
-const buildInvoiceWhatsAppUrl = (invoice) => {
-  const digits = toWhatsAppDigits(invoice?.patient_phone_number)
-  if (!digits) return null
-
-  const name = String(invoice?.patient_name ?? '').trim() || 'there'
-  const invoiceNumber = String(invoice?.invoice_number ?? '').trim() || '—'
-  const lines = [`Hello ${name},`, `Your invoice *${invoiceNumber}* is ready.`]
-
-  const amountRaw = invoice?.total_amount
-  if (amountRaw != null && String(amountRaw).trim() !== '') {
-    const amountStr = formatAmountExact(amountRaw)
-    if (amountStr && amountStr !== '-') lines.push(`Amount: ${amountStr}`)
-  }
-
-  if (invoice?.status != null && String(invoice.status).trim() !== '') {
-    const statusLabel = formatStatusLabel(invoice.status)
-    if (statusLabel && statusLabel !== '-') lines.push(`Status: ${statusLabel}`)
-  }
-
-  lines.push('Please find the invoice PDF attached / saved from our care desk.')
-  return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`
-}
-
 const statusBadgeClass = (status) => {
   const u = String(status || '')
     .trim()
@@ -485,6 +494,9 @@ const readCellValue = (invoice, columnId) => {
   }
   if (columnId === 'booking_location_type') {
     return formatLocationType(invoice?.booking_location_type)
+  }
+  if (columnId === 'booking_locality') {
+    return unwrapLocationText(invoice?.booking_locality) || '-'
   }
   const value = invoice?.[columnId]
   if (isBooleanColumn(columnId, value)) return readValue(value)
@@ -522,7 +534,11 @@ const escapeHtml = (value) =>
 
 const exportCellText = (invoice, columnId) => readCellValue(invoice, columnId)
 
-const renderTableCellContent = (invoice, colId, { onInvoiceNumberClick, generatingPdfInvoiceId } = {}) => {
+const renderTableCellContent = (
+  invoice,
+  colId,
+  { onInvoiceNumberClick, generatingPdfInvoiceId, onPatientPhoneClick, sendingWhatsAppInvoiceId } = {}
+) => {
   if (colId === 'invoice_number') {
     const num = invoice?.invoice_number
     if (!num) return '-'
@@ -566,8 +582,10 @@ const renderTableCellContent = (invoice, colId, { onInvoiceNumberClick, generati
   if (colId === 'patient_phone_number') {
     const phone = readCellValue(invoice, colId)
     const display = phone && phone !== '-' ? phone : '-'
-    const url = buildInvoiceWhatsAppUrl(invoice)
-    if (!url) {
+    const digits = indianMobileDigits(invoice?.patient_phone_number)
+    const invoiceId = invoice?.id
+    const isSending = invoiceId != null && sendingWhatsAppInvoiceId === invoiceId
+    if (!digits || !invoiceId || !onPatientPhoneClick) {
       return (
         <span
           className="block min-w-0 max-w-[9rem] truncate text-slate-700"
@@ -584,13 +602,13 @@ const renderTableCellContent = (invoice, colId, { onInvoiceNumberClick, generati
     return (
       <button
         type="button"
-        onClick={() => {
-          window.open(url, '_blank', 'noopener,noreferrer')
-        }}
-        className="block min-w-0 max-w-[9rem] truncate rounded-sm font-medium text-emerald-700 underline-offset-2 transition-colors hover:text-emerald-800 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+        onClick={() => onPatientPhoneClick(invoice)}
+        disabled={isSending}
+        className="inline-flex min-w-0 max-w-[9rem] items-center gap-1 truncate rounded-sm font-medium text-emerald-700 underline-offset-2 transition-colors hover:text-emerald-800 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:cursor-wait disabled:opacity-60"
         title={`Send invoice on WhatsApp to ${display}`}
         aria-label={`Send invoice on WhatsApp to ${display}`}
       >
+        {isSending ? <FiLoader className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
         {display}
       </button>
     )
@@ -669,6 +687,13 @@ const Invoices = () => {
   const [showColumnChooser, setShowColumnChooser] = useState(false)
   const [dragColId, setDragColId] = useState(null)
   const [generatingPdfInvoiceId, setGeneratingPdfInvoiceId] = useState(null)
+  const [whatsAppInvoice, setWhatsAppInvoice] = useState(null)
+  const [whatsAppPhone, setWhatsAppPhone] = useState('')
+  const [whatsAppFile, setWhatsAppFile] = useState(null)
+  const [whatsAppError, setWhatsAppError] = useState('')
+  const [whatsAppSending, setWhatsAppSending] = useState(false)
+  const [whatsAppSuccess, setWhatsAppSuccess] = useState('')
+  const [preparingWhatsAppId, setPreparingWhatsAppId] = useState(null)
   const chooserRef = useRef(null)
   const totalCountRef = useRef(0)
 
@@ -676,7 +701,7 @@ const Invoices = () => {
 
   const yearOptions = useMemo(() => {
     const current = new Date().getFullYear()
-    return [current, current - 1, current - 2, current - 3]
+    return [current + 1, current, current - 1, current - 2, current - 3]
   }, [])
 
   const resolveRequestPageSize = (selection, totalCount) => {
@@ -930,6 +955,139 @@ const Invoices = () => {
     },
     [baseUrl]
   )
+
+  const closeWhatsAppModal = () => {
+    if (whatsAppSending) return
+    setWhatsAppInvoice(null)
+    setWhatsAppPhone('')
+    setWhatsAppFile(null)
+    setWhatsAppError('')
+  }
+
+  useEffect(() => {
+    if (!whatsAppInvoice) return undefined
+    const onKey = (event) => {
+      if (event.key === 'Escape') closeWhatsAppModal()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [whatsAppInvoice, whatsAppSending])
+
+  const handlePatientPhoneClick = useCallback(
+    async (invoice) => {
+      const invoiceId = invoice?.id
+      const digits = indianMobileDigits(invoice?.patient_phone_number)
+      if (!invoiceId) {
+        setError('Invoice id is missing for this row.')
+        return
+      }
+      if (!digits) {
+        setError('Patient mobile number is missing or invalid for WhatsApp.')
+        return
+      }
+      const token = localStorage.getItem('access_token')
+      if (!token) {
+        setError('Authorization token missing. Please log in again.')
+        return
+      }
+      if (!baseUrl) {
+        setError('Missing VITE_BASEURL_CARE in .env')
+        return
+      }
+
+      setPreparingWhatsAppId(invoiceId)
+      setError('')
+      setWhatsAppSuccess('')
+      setWhatsAppError('')
+      setWhatsAppInvoice(invoice)
+      setWhatsAppPhone(digits)
+      setWhatsAppFile(null)
+      try {
+        const response = await axios.get(`${baseUrl}/api/billing/invoices/${invoiceId}/`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        const detail = response.data?.data || response.data || invoice
+        const file = await buildResourceWhatsAppPdfFile({
+          invoice: {
+            ...invoice,
+            ...detail,
+            patient_name: invoice.patient_name || detail.patient_name,
+            booking: detail.booking || invoice.booking,
+          },
+          orgName: 'Vaishnavi Medicare',
+          docTitle: 'Invoice',
+        })
+        setWhatsAppFile(file)
+      } catch (err) {
+        console.error('Invoice WhatsApp PDF error:', err)
+        setWhatsAppError('Could not prepare the invoice PDF. Try again.')
+      } finally {
+        setPreparingWhatsAppId(null)
+      }
+    },
+    [baseUrl]
+  )
+
+  const submitWhatsApp = async () => {
+    const invoiceId = whatsAppInvoice?.id
+    const phone = indianMobileDigits(whatsAppPhone)
+    if (!invoiceId) {
+      setWhatsAppError('Invoice id is missing for this row.')
+      return
+    }
+    if (!phone) {
+      setWhatsAppError('Enter a valid 10-digit Indian mobile number.')
+      return
+    }
+    const token = localStorage.getItem('access_token')
+    if (!token) {
+      setWhatsAppError('Authorization token missing. Please log in again.')
+      return
+    }
+    setWhatsAppSending(true)
+    setWhatsAppError('')
+    try {
+      let file = whatsAppFile
+      if (!file) {
+        const response = await axios.get(`${baseUrl}/api/billing/invoices/${invoiceId}/`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        file = await buildResourceWhatsAppPdfFile({
+          invoice: { ...whatsAppInvoice, ...(response.data?.data || response.data || {}) },
+          orgName: 'Vaishnavi Medicare',
+          docTitle: 'Invoice',
+        })
+        setWhatsAppFile(file)
+      }
+      const form = new FormData()
+      form.append('phone', phone)
+      form.append('file', file, file.name || 'invoice.pdf')
+      const response = await axios.post(
+        `${baseUrl}/api/billing/invoices/${invoiceId}/send-whatsapp/`,
+        form,
+        { headers: { Authorization: `Bearer ${token}` } }
+      )
+      const sentTo = response.data?.phone || phone
+      const invoiceLabel = response.data?.invoice_number || whatsAppInvoice?.invoice_number || ''
+      setWhatsAppInvoice(null)
+      setWhatsAppPhone('')
+      setWhatsAppFile(null)
+      setWhatsAppSuccess(
+        invoiceLabel
+          ? `Invoice ${invoiceLabel} sent on WhatsApp to ${sentTo}.`
+          : `Invoice sent on WhatsApp to ${sentTo}.`
+      )
+    } catch (err) {
+      const data = err?.response?.data
+      const message =
+        (typeof data?.detail === 'string' && data.detail) ||
+        (typeof data?.message === 'string' && data.message) ||
+        'Could not send the invoice on WhatsApp.'
+      setWhatsAppError(message)
+    } finally {
+      setWhatsAppSending(false)
+    }
+  }
 
   const exportPdf = () => {
     if (!exportColumnIds.length) {
@@ -1500,6 +1658,8 @@ const Invoices = () => {
                         {renderTableCellContent(invoice, colId, {
                           onInvoiceNumberClick: handleInvoiceNumberClick,
                           generatingPdfInvoiceId,
+                          onPatientPhoneClick: handlePatientPhoneClick,
+                          sendingWhatsAppInvoiceId: preparingWhatsAppId,
                         })}
                       </td>
                     ))}
@@ -1545,6 +1705,82 @@ const Invoices = () => {
           </div>
         </>
       )}
+
+      {whatsAppSuccess ? (
+        <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800" role="status">
+          {whatsAppSuccess}
+        </div>
+      ) : null}
+
+      {whatsAppInvoice ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
+          role="presentation"
+          onClick={closeWhatsAppModal}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="invoice-whatsapp-title"
+            className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-4 shadow-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="invoice-whatsapp-title" className="text-sm font-semibold text-slate-900">
+              Send invoice on WhatsApp
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              A PDF of this invoice is attached and sent to this mobile number.
+            </p>
+            <label htmlFor="invoice-whatsapp-phone" className="mt-3 mb-1 block text-xs font-medium text-slate-700">
+              Mobile number
+            </label>
+            <input
+              id="invoice-whatsapp-phone"
+              type="tel"
+              inputMode="tel"
+              autoComplete="tel"
+              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-base text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 sm:text-xs"
+              value={whatsAppPhone}
+              onChange={(e) => {
+                setWhatsAppPhone(e.target.value)
+                setWhatsAppError('')
+              }}
+              disabled={whatsAppSending}
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              {whatsAppFile?.name
+                ? `Attached PDF: ${whatsAppFile.name}`
+                : preparingWhatsAppId
+                  ? 'Preparing invoice PDF…'
+                  : 'Invoice PDF will be prepared before send.'}
+            </p>
+            {whatsAppError ? (
+              <div className="mt-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-700" role="alert">
+                {whatsAppError}
+              </div>
+            ) : null}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={whatsAppSending}
+                onClick={closeWhatsAppModal}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={whatsAppSending || Boolean(preparingWhatsAppId)}
+                onClick={submitWhatsApp}
+              >
+                {whatsAppSending ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+                {whatsAppSending ? 'Sending…' : 'Send WhatsApp'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }
