@@ -558,6 +558,7 @@ export default function ResourceBooking() {
   const [whatsAppSending, setWhatsAppSending] = useState(false)
   const [whatsAppSource, setWhatsAppSource] = useState('daily')
   const [whatsAppFile, setWhatsAppFile] = useState(null)
+  const [preparingInvoiceWhatsApp, setPreparingInvoiceWhatsApp] = useState(false)
   const selectedDailyIdRef = useRef(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importFile, setImportFile] = useState(null)
@@ -1347,21 +1348,41 @@ export default function ResourceBooking() {
     setPdfOpen(true)
   }
 
-  const monthEndPrintOptions = useCallback(
-    () => ({
+  const monthEndPrintOptions = useCallback(() => {
+    const code = invoicePatient?.code || invoicePatient?.id
+    const periodStart =
+      invoiceData?.billing_period?.period_start ||
+      String(invoiceData?.period_start || '').slice(0, 10)
+    const periodEnd =
+      invoiceData?.billing_period?.period_end ||
+      String(invoiceData?.period_end || '').slice(0, 10)
+    const draft = pdfOpen
+      ? pdfDraft
+      : {
+          ...pdfDraft,
+          invoiceNumber: invoiceData?.invoice_number || `RESINV-${invoiceMonth}-${code}`,
+          due: invoiceData?.due_date || monthEndDate(invoiceMonth),
+          gstin: invoiceData?.gstin || pdfDraft.gstin,
+          notes:
+            invoiceData?.notes != null && invoiceData.notes !== '' ? invoiceData.notes : pdfDraft.notes,
+          terms:
+            invoiceData?.terms != null && invoiceData.terms !== '' ? invoiceData.terms : pdfDraft.terms,
+          ref: periodStart && periodEnd ? `${periodStart} → ${periodEnd}` : pdfDraft.ref,
+        }
+    return {
       org: {
-        name: pdfDraft.orgName,
-        logoUrl: pdfDraft.logoUrl,
-        email: pdfDraft.email,
-        phone: pdfDraft.phone,
-        gstin: pdfDraft.gstin || invoiceData?.gstin,
+        name: draft.orgName,
+        logoUrl: draft.logoUrl,
+        email: draft.email,
+        phone: draft.phone,
+        gstin: draft.gstin || invoiceData?.gstin,
       },
       invoice: {
-        number: pdfDraft.invoiceNumber,
+        number: draft.invoiceNumber,
         date: invoiceData?.issue_date || monthEndDate(invoiceMonth),
-        due: pdfDraft.due,
+        due: draft.due,
         status: invoiceData?.status || '',
-        period: pdfDraft.ref,
+        period: draft.ref,
       },
       billTo: {
         name: invoiceData?.patient_name || invoiceData?.customer_name || invoicePatient?.name,
@@ -1385,12 +1406,11 @@ export default function ResourceBooking() {
         remaining_amount: invoiceData?.remaining_amount,
         total_amount: invoiceTotal,
       },
-      notes: pdfDraft.notes,
-      terms: pdfDraft.terms,
+      notes: draft.notes,
+      terms: draft.terms,
       statusLabel: 'Resource booking invoice',
-    }),
-    [invoicePatient, invoiceLines, pdfDraft, invoiceData, invoiceMonth, invoiceTotal]
-  )
+    }
+  }, [invoicePatient, invoiceLines, pdfDraft, pdfOpen, invoiceData, invoiceMonth, invoiceTotal])
 
   const printMonthEndInvoice = useCallback(() => {
     if (!invoicePatient || !invoiceLines.length) return
@@ -1504,11 +1524,25 @@ export default function ResourceBooking() {
   }
 
   const openInvoiceWhatsApp = async () => {
+    const invoiceId = resolveInvoiceId(invoiceRecordId)
+    if (invoiceId == null || invoiceId === '' || invoiceAlreadyVoided) {
+      await openWhatsAppSend({
+        invoiceId,
+        phoneHint: '',
+        patientId: invoicePatient?.id || invoiceData?.patient,
+        source: 'invoice',
+        voided: invoiceAlreadyVoided,
+      })
+      return
+    }
+    setPreparingInvoiceWhatsApp(true)
     try {
       const file = await buildMonthEndInvoicePdfFile(monthEndPrintOptions())
       setWhatsAppFile(file)
     } catch {
       setWhatsAppFile(null)
+    } finally {
+      setPreparingInvoiceWhatsApp(false)
     }
     await openWhatsAppSend({
       invoiceId: resolveInvoiceId(invoiceRecordId),
@@ -2230,6 +2264,34 @@ export default function ResourceBooking() {
             >
               Record payment
             </button>
+            <button
+              type="button"
+              onClick={openInvoiceWhatsApp}
+              disabled={
+                !invoicePatient ||
+                !invoiceLines.length ||
+                issuing ||
+                voiding ||
+                whatsAppSending ||
+                preparingInvoiceWhatsApp
+              }
+              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600 bg-emerald-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              aria-label="Send month-end invoice on WhatsApp"
+              title={
+                invoiceRecordId == null || invoiceRecordId === ''
+                  ? 'Issue the month-end invoice first, then send it on WhatsApp.'
+                  : invoiceAlreadyVoided
+                    ? 'This invoice is voided and cannot be sent on WhatsApp.'
+                    : 'Send the cumulative month-end invoice on WhatsApp'
+              }
+            >
+              {(whatsAppSending && whatsAppSource === 'invoice') || preparingInvoiceWhatsApp ? (
+                <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+              ) : (
+                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+              )}
+              WhatsApp
+            </button>
             <button type="button" className={btnSecondary} disabled={!invoicePatient || !invoiceLines.length} onClick={openPdfEditor}>
               PDF
             </button>
@@ -2874,10 +2936,10 @@ export default function ResourceBooking() {
               <button
                 type="button"
                 className={btnGhost}
-                disabled={!invoiceRecordId || invoiceAlreadyVoided || whatsAppSending}
-                onClick={openInvoiceWhatsApp}
-              >
-                {whatsAppSending && whatsAppSource === 'invoice' ? (
+              disabled={!invoiceRecordId || invoiceAlreadyVoided || whatsAppSending || preparingInvoiceWhatsApp}
+              onClick={openInvoiceWhatsApp}
+            >
+              {(whatsAppSending && whatsAppSource === 'invoice') || preparingInvoiceWhatsApp ? (
                   <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
                 ) : (
                   <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
@@ -3042,7 +3104,11 @@ export default function ResourceBooking() {
         open={whatsAppOpen}
         onClose={closeWhatsAppModal}
         title="Send invoice on WhatsApp"
-        description="A PDF of the selected mapping or invoice is attached and sent to this mobile number."
+        description={
+          whatsAppSource === 'invoice'
+            ? 'The cumulative month-end invoice PDF is attached and sent to this mobile number.'
+            : 'A PDF of the selected mapping is attached and sent to this mobile number.'
+        }
         labelledBy="rb-whatsapp-title"
         footer={
           <>
