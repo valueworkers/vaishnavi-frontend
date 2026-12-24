@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { FaMapMarkerAlt, FaParking, FaMotorcycle, FaCarAlt, FaPlus, FaEdit, FaTrash, FaBed, FaBuilding } from 'react-icons/fa';
-import { FiColumns, FiDownload, FiEdit2, FiEye, FiMoreVertical, FiPlus, FiRefreshCw, FiSearch, FiTrash2, FiX } from 'react-icons/fi';
+import { FiChevronDown, FiChevronUp, FiColumns, FiDownload, FiEdit2, FiEye, FiEyeOff, FiMoreVertical, FiPlus, FiRefreshCw, FiSearch, FiTrash2, FiX } from 'react-icons/fi';
 import { TiTick, TiTimes } from 'react-icons/ti';
 import { IoIosPerson, IoIosPeople } from 'react-icons/io';
 import { IoClose } from 'react-icons/io5';
@@ -61,6 +61,38 @@ function venueTypeLabel(venue, venueTypeMap) {
 function venueThumb(venue) {
   const list = venue.photos?.length ? venue.photos : venue.imgList || [];
   return list[0] || '';
+}
+
+function venuePagination(data, page, pageSize = 0) {
+  const count = Number(data?.count) || 0;
+  const results = Array.isArray(data?.results) ? data.results : [];
+  const size =
+    data?.next && results.length
+      ? results.length
+      : !data?.previous && results.length
+        ? results.length
+        : pageSize || results.length || 1;
+  const totalPages = Number(data?.total_pages) || Math.max(1, Math.ceil(count / size) || 1);
+  return {
+    count,
+    total_pages: totalPages,
+    current_page: Number(data?.current_page) || page,
+    next: data?.next || null,
+    previous: data?.previous || null,
+    page_size: size,
+  };
+}
+
+function venueListParams(page, { search, status, locality, ordering } = {}) {
+  const params = { page };
+  const q = String(search || '').trim();
+  if (q) params.search = q;
+  if (status === 'active') params.is_active = true;
+  if (status === 'inactive') params.is_active = false;
+  const loc = String(locality || '').trim();
+  if (loc) params.locality = loc;
+  if (ordering) params.ordering = ordering;
+  return params;
 }
 
 const seatingIcon = type => {
@@ -291,7 +323,8 @@ const VenuesDashboard = () => {
     total_pages: 1,
     current_page: 1,
     next: null,
-    previous: null
+    previous: null,
+    page_size: 0,
   });
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
@@ -337,6 +370,11 @@ const VenuesDashboard = () => {
   const [imageViewerIndex, setImageViewerIndex] = useState(0);
   const [imageViewerTitle, setImageViewerTitle] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [localityFilter, setLocalityFilter] = useState('');
+  const [ordering, setOrdering] = useState('');
+  const [togglingVenueId, setTogglingVenueId] = useState(null);
+  const [photoPreview, setPhotoPreview] = useState(null);
   const [showColumnChooser, setShowColumnChooser] = useState(false);
   const [draggedColumn, setDraggedColumn] = useState(null);
   const [visibleCols, setVisibleCols] = useState(() => {
@@ -506,7 +544,7 @@ const VenuesDashboard = () => {
         ? { 
             headers: { Authorization: `Bearer ${access}` },
             signal: signal,
-            params: { page }
+            params: { page },
           }
         : { signal: signal, params: { page } };
      
@@ -520,13 +558,7 @@ const VenuesDashboard = () => {
         
         // Extract pagination info
         if (response.data) {
-          setPagination({
-            count: response.data.count || 0,
-            total_pages: response.data.total_pages || 1,
-            current_page: response.data.current_page || page,
-            next: response.data.next || null,
-            previous: response.data.previous || null
-          });
+          setPagination((prev) => venuePagination(response.data, page, prev.page_size));
         }
         
         // Check if we got valid data
@@ -566,13 +598,7 @@ const VenuesDashboard = () => {
           dispatch(setVenuesRedux([]));
           // Still update pagination info even if no venues
           if (response.data) {
-            setPagination({
-              count: response.data.count || 0,
-              total_pages: response.data.total_pages || 1,
-              current_page: response.data.current_page || page,
-              next: response.data.next || null,
-              previous: response.data.previous || null
-            });
+            setPagination((prev) => venuePagination(response.data, page, prev.page_size));
           }
           setIsLoadingVenues(false);
           isFetchingRef.current = false;
@@ -630,24 +656,7 @@ const VenuesDashboard = () => {
 
   const canManageVenues = useMemo(() => hasOwnerPrivileges(authUser), [authUser]);
 
-  const filteredVenues = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return venues;
-    return venues.filter((v) => {
-      const hay = [
-        v.name,
-        v.locality,
-        v.buildingName,
-        v.city,
-        venueTypeLabel(v, venueTypeMap),
-        venueFacilitiesText(v),
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [venues, searchQuery, venueTypeMap]);
+  const filteredVenues = venues;
 
   const shownColCount = useMemo(
     () => VENUE_COLUMNS.filter((c) => visibleCols[c.id] !== false).length,
@@ -1086,20 +1095,35 @@ const VenuesDashboard = () => {
         // Refresh venues list to get updated data with current page
         // Use a separate config for GET request (doesn't need FormData headers)
         const getConfig = access
-          ? { headers: { Authorization: `Bearer ${access}` }, params: { page: pagination.current_page || 1 } }
-          : { params: { page: pagination.current_page || 1 } };
+          ? {
+              headers: { Authorization: `Bearer ${access}` },
+              params: venueListParams(pagination.current_page || 1, {
+                search: searchQuery,
+                status: statusFilter,
+                locality: localityFilter,
+                ordering,
+              }),
+            }
+          : {
+              params: venueListParams(pagination.current_page || 1, {
+                search: searchQuery,
+                status: statusFilter,
+                locality: localityFilter,
+                ordering,
+              }),
+            };
         const venuesResponse = await axios.get(`${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/`, getConfig);
         const venuesData = venuesResponse.data?.results || venuesResponse.data || [];
         
         // Update pagination info
         if (venuesResponse.data) {
-          setPagination({
-            count: venuesResponse.data.count || 0,
-            total_pages: venuesResponse.data.total_pages || 1,
-            current_page: venuesResponse.data.current_page || pagination.current_page || 1,
-            next: venuesResponse.data.next || null,
-            previous: venuesResponse.data.previous || null
-          });
+          setPagination((prev) =>
+            venuePagination(
+              venuesResponse.data,
+              pagination.current_page || 1,
+              prev.page_size
+            )
+          );
         }
         
         const normalizedVenues = venuesData.map(normalizeVenue);
@@ -1268,11 +1292,14 @@ const VenuesDashboard = () => {
   }, [showImageViewer, imageViewerPhotos.length]);
 
   const fetchVenuesPage = useCallback(
-    (page = 1, search = searchQuery) => {
+    (page = 1, overrides = {}) => {
       const access = localStorage.getItem('access_token');
-      const params = { page };
-      const q = String(search || '').trim();
-      if (q) params.search = q;
+      const params = venueListParams(page, {
+        search: overrides.search ?? searchQuery,
+        status: overrides.status ?? statusFilter,
+        locality: overrides.locality ?? localityFilter,
+        ordering: overrides.ordering ?? ordering,
+      });
       const config = access
         ? { headers: { Authorization: `Bearer ${access}` }, params }
         : { params };
@@ -1284,13 +1311,7 @@ const VenuesDashboard = () => {
         .then((response) => {
           const venuesData = response.data?.results || response.data || [];
           if (response.data) {
-            setPagination({
-              count: response.data.count || 0,
-              total_pages: response.data.total_pages || 1,
-              current_page: response.data.current_page || page,
-              next: response.data.next || null,
-              previous: response.data.previous || null,
-            });
+            setPagination((prev) => venuePagination(response.data, page, prev.page_size));
           }
           const normalizedVenues = venuesData.map(normalizeVenue);
           setVenues(normalizedVenues);
@@ -1311,13 +1332,56 @@ const VenuesDashboard = () => {
           dispatch(setError(error.message || 'Failed to fetch venues'));
         });
     },
-    [dispatch, searchQuery]
+    [dispatch, searchQuery, statusFilter, localityFilter, ordering]
   );
 
-  const handlePageChange = (newPage) => {
-    if (newPage >= 1 && newPage <= (pagination.total_pages || 1)) {
-      fetchVenuesPage(newPage, searchQuery);
+  const handleToggleVenueActive = async (venue) => {
+    if (!venue?.id || togglingVenueId != null) return;
+    const access = localStorage.getItem('access_token');
+    if (!access) {
+      showAlert('Authorization token missing. Please log in again.', 'error');
+      return;
     }
+    const wasActive = venue.enabled !== false;
+    const nextActive = !wasActive;
+    setTogglingVenueId(venue.id);
+    setVenues((prev) =>
+      prev.map((item) =>
+        item.id === venue.id ? { ...item, enabled: nextActive, is_active: nextActive } : item
+      )
+    );
+    try {
+      const formData = new FormData();
+      formData.append('is_active', nextActive);
+      await axios.patch(
+        `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/venues/${venue.id}/`,
+        formData,
+        { headers: { Authorization: `Bearer ${access}` } }
+      );
+      if (statusFilter !== 'all') fetchVenuesPage(pagination.current_page || 1);
+    } catch {
+      setVenues((prev) =>
+        prev.map((item) =>
+          item.id === venue.id ? { ...item, enabled: wasActive, is_active: wasActive } : item
+        )
+      );
+      showAlert('Could not update venue status.', 'error');
+    } finally {
+      setTogglingVenueId(null);
+    }
+  };
+
+  const toggleSort = (field) => {
+    const next = ordering === field ? `-${field}` : ordering === `-${field}` ? '' : field;
+    setOrdering(next);
+    fetchVenuesPage(1, { ordering: next });
+  };
+
+  const handlePageChange = (newPage) => {
+    if (newPage < 1 || newPage === pagination.current_page) return;
+    if (newPage > pagination.current_page && !pagination.next) return;
+    if (newPage < pagination.current_page && !pagination.previous) return;
+    fetchVenuesPage(newPage);
   };
 
   const iconBtnClass =
@@ -1361,10 +1425,56 @@ const VenuesDashboard = () => {
             aria-label="Search venues"
           />
         </div>
+        <label className="flex h-10 shrink-0 items-center gap-1.5 text-xs text-slate-600">
+          Status
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              const next = e.target.value;
+              setStatusFilter(next);
+              fetchVenuesPage(1, { status: next });
+            }}
+            className="h-10 rounded-lg border border-stone-300 bg-white px-2 text-sm text-slate-900 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-600/20"
+            aria-label="Filter venues by status"
+          >
+            <option value="all">All</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select>
+        </label>
+        <input
+          type="search"
+          value={localityFilter}
+          onChange={(e) => setLocalityFilter(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              fetchVenuesPage(1, { locality: localityFilter });
+            }
+          }}
+          placeholder="Locality"
+          className={`${fieldClass} h-10 w-full py-0 sm:w-36`}
+          aria-label="Filter venues by locality"
+        />
+        {searchQuery || statusFilter !== 'all' || localityFilter || ordering ? (
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('all');
+              setLocalityFilter('');
+              setOrdering('');
+              fetchVenuesPage(1, { search: '', status: 'all', locality: '', ordering: '' });
+            }}
+            className={btnGhost}
+          >
+            Clear
+          </button>
+        ) : null}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => fetchVenuesPage(pagination.current_page || 1, searchQuery)}
+            onClick={() => fetchVenuesPage(pagination.current_page || 1)}
             disabled={isLoadingVenues}
             className={iconBtnClass}
             aria-label="Refresh venues"
@@ -1401,14 +1511,26 @@ const VenuesDashboard = () => {
         <ErrorState message={listError} onRetry={() => fetchVenuesPage(pagination.current_page || 1)} />
       ) : filteredVenues.length === 0 ? (
         <EmptyState
-          title={searchQuery.trim() ? 'No matching venues' : 'No venues found'}
+          title={
+            searchQuery.trim() || statusFilter !== 'all' || localityFilter.trim()
+              ? 'No matching venues'
+              : 'No venues found'
+          }
           description={
-            searchQuery.trim()
-              ? 'Try a different search term.'
+            searchQuery.trim() || statusFilter !== 'all' || localityFilter.trim()
+              ? 'Try a different search or filter.'
               : 'Add a venue to get started.'
           }
-          actionLabel={canManageVenues && !searchQuery.trim() ? 'Add venue' : undefined}
-          onAction={canManageVenues && !searchQuery.trim() ? handleAddVenue : undefined}
+          actionLabel={
+            canManageVenues && !searchQuery.trim() && statusFilter === 'all' && !localityFilter.trim()
+              ? 'Add venue'
+              : undefined
+          }
+          onAction={
+            canManageVenues && !searchQuery.trim() && statusFilter === 'all' && !localityFilter.trim()
+              ? handleAddVenue
+              : undefined
+          }
         />
       ) : (
         <div className={`${tableWrapClass} min-w-0 max-w-full overflow-x-auto`}>
@@ -1429,7 +1551,28 @@ const VenuesDashboard = () => {
                   >
                     <span className={`inline-flex items-center gap-1 ${col.id === 'actions' ? 'justify-end' : ''}`}>
                       <FiMoreVertical className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden />
-                      <span>{col.label}</span>
+                      {col.id === 'venue' || col.id === 'capacity' ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSort(col.id === 'venue' ? 'name' : 'capacity');
+                          }}
+                          className="inline-flex h-8 min-w-8 items-center gap-1 rounded-md px-1 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                          aria-label={`Sort by ${col.label}`}
+                        >
+                          <span>{col.label}</span>
+                          <span className="inline-flex h-7 w-7 items-center justify-center text-slate-600" aria-hidden>
+                            {ordering === (col.id === 'venue' ? 'name' : 'capacity') ? (
+                              <FiChevronUp className="h-4 w-4" />
+                            ) : (
+                              <FiChevronDown className={`h-4 w-4 ${ordering === (col.id === 'venue' ? '-name' : '-capacity') ? '' : 'text-slate-400'}`} />
+                            )}
+                          </span>
+                        </button>
+                      ) : (
+                        <span>{col.label}</span>
+                      )}
                     </span>
                   </th>
                 ))}
@@ -1443,11 +1586,46 @@ const VenuesDashboard = () => {
                   venue: (
                     <div className="flex min-w-0 items-center gap-2.5">
                       {thumb ? (
-                        <img
-                          src={thumb}
-                          alt=""
-                          className="h-10 w-10 shrink-0 rounded-md border border-stone-200 object-cover"
-                        />
+                        <button
+                          type="button"
+                          className="relative h-10 w-10 shrink-0 overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                          aria-label={`Preview photos for ${venue.name}`}
+                          onMouseEnter={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setPhotoPreview({
+                              src: thumb,
+                              name: venue.name || 'Venue',
+                              top: rect.bottom + 8,
+                              left: Math.min(rect.left, window.innerWidth - 220),
+                            });
+                          }}
+                          onMouseLeave={() => setPhotoPreview(null)}
+                          onFocus={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setPhotoPreview({
+                              src: thumb,
+                              name: venue.name || 'Venue',
+                              top: rect.bottom + 8,
+                              left: Math.min(rect.left, window.innerWidth - 220),
+                            });
+                          }}
+                          onBlur={() => setPhotoPreview(null)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPhotoPreview(null);
+                            openImageViewer(
+                              photos.length ? photos : [thumb].filter(Boolean),
+                              0,
+                              venue.name
+                            );
+                          }}
+                        >
+                          <img
+                            src={thumb}
+                            alt=""
+                            className="h-10 w-10 rounded-md border border-stone-200 object-cover"
+                          />
+                        </button>
                       ) : (
                         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-stone-200 bg-stone-50 text-stone-400">
                           <FaBuilding className="h-4 w-4" aria-hidden />
@@ -1508,21 +1686,25 @@ const VenuesDashboard = () => {
                           <FiEdit2 className="h-3.5 w-3.5" />
                         </button>
                       ) : null}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openImageViewer(
-                            photos.length ? photos : [thumb].filter(Boolean),
-                            0,
-                            venue.name
-                          );
-                        }}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-stone-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
-                        aria-label={`View photos for ${venue.name}`}
-                      >
-                        <FiEye className="h-3.5 w-3.5" />
-                      </button>
+                      {canManageVenues ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleVenueActive(venue);
+                          }}
+                          disabled={togglingVenueId === venue.id}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-stone-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 disabled:opacity-50"
+                          aria-label={`${venue.enabled === false ? 'Activate' : 'Deactivate'} ${venue.name}`}
+                          title={venue.enabled === false ? 'Inactive' : 'Active'}
+                        >
+                          {venue.enabled === false ? (
+                            <FiEyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <FiEye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      ) : null}
                       {canManageVenues ? (
                         <button
                           type="button"
@@ -1566,13 +1748,13 @@ const VenuesDashboard = () => {
             Showing page {pagination.current_page} of {pagination.total_pages || 1} (
             {pagination.count} total venues)
           </p>
-          {pagination.total_pages > 1 && (
+          {pagination.next || pagination.previous || pagination.total_pages > 1 ? (
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => handlePageChange(pagination.current_page - 1)}
                 disabled={!pagination.previous || isLoadingVenues}
-                className={btnGhost}
+                className={`${btnGhost} min-h-10 min-w-10`}
               >
                 Previous
               </button>
@@ -1580,12 +1762,12 @@ const VenuesDashboard = () => {
                 type="button"
                 onClick={() => handlePageChange(pagination.current_page + 1)}
                 disabled={!pagination.next || isLoadingVenues}
-                className={btnGhost}
+                className={`${btnGhost} min-h-10 min-w-10`}
               >
                 Next
               </button>
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -2459,6 +2641,17 @@ const VenuesDashboard = () => {
           </div>
         </div>
       )}
+
+      {photoPreview?.src ? (
+        <div
+          className="pointer-events-none fixed z-[70] w-52 overflow-hidden rounded-lg border border-stone-200 bg-white shadow-md"
+          style={{ top: photoPreview.top, left: photoPreview.left }}
+          role="presentation"
+        >
+          <img src={photoPreview.src} alt="" className="h-36 w-full object-cover" />
+          <p className="truncate px-2 py-1 text-xs text-slate-700">{photoPreview.name}</p>
+        </div>
+      ) : null}
 
       {showImageViewer && imageViewerPhotos.length > 0 && (
         <div

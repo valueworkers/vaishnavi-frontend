@@ -18,6 +18,8 @@ import {
   FiColumns,
   FiDownload,
   FiMoreVertical,
+  FiSearch,
+  FiFilter,
 } from 'react-icons/fi';
 import * as XLSX from 'xlsx';
 import AlertModal from '../AlertModal';
@@ -26,6 +28,41 @@ import { compressFileForUpload } from '../../utils/compressUploadFiles';
 const SERVICE_TYPE_OPTIONS = ['OPD', 'IN_HOUSE', 'CLIENT_SIDE'];
 
 const ITEMS_PER_PAGE = 10; // Matches API page size
+
+function servicesListUrl({ page = 1, search = '', status = 'all', serviceType = '', ordering = '' } = {}) {
+  const params = new URLSearchParams();
+  params.set('page', String(page));
+  params.set('page_size', String(ITEMS_PER_PAGE));
+  const q = String(search || '').trim();
+  if (q) params.set('search', q);
+  if (status === 'active') params.set('is_active', 'true');
+  if (status === 'inactive') params.set('is_active', 'false');
+  if (serviceType) params.set('service_type', serviceType);
+  if (ordering) params.set('ordering', ordering);
+  return `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?${params.toString()}`;
+}
+
+function servicesPageFromUrl(pageUrl, fallback = 1) {
+  if (!pageUrl) return fallback;
+  try {
+    const page = new URL(pageUrl, import.meta.env.VITE_BASEURL_CARE).searchParams.get('page');
+    const n = Number(page);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function servicesPaginationFrom(data, listLength, page) {
+  const count = data?.count ?? listLength;
+  return {
+    next: data?.next || null,
+    previous: data?.previous || null,
+    count,
+    total_pages: data?.total_pages ?? Math.max(1, Math.ceil(count / ITEMS_PER_PAGE) || 1),
+    current_page: data?.current_page ?? page,
+  };
+}
 
 const SERVICE_COLUMNS = [
   { id: 'photo', label: 'Photo', locked: true },
@@ -383,6 +420,14 @@ const ServiceDashboard = () => {
 
   const [locations, setLocations] = useState([]);
   const [isLoadingLocations, setIsLoadingLocations] = useState(false);
+  const [serviceSearch, setServiceSearch] = useState('');
+  const [serviceStatus, setServiceStatus] = useState('all');
+  const [serviceTypeFilter, setServiceTypeFilter] = useState('');
+  const [serviceOrdering, setServiceOrdering] = useState('');
+  const [nameSortOpen, setNameSortOpen] = useState(false);
+  const [nameSortMenu, setNameSortMenu] = useState({ top: 0, left: 0 });
+  const nameSortRef = useRef(null);
+  const nameSortMenuRef = useRef(null);
   const [servicesPagination, setServicesPagination] = useState({
     next: null,
     previous: null,
@@ -497,6 +542,24 @@ const ServiceDashboard = () => {
     XLSX.writeFile(wb, `services-${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
+  useEffect(() => {
+    if (!nameSortOpen) return undefined;
+    const close = (event) => {
+      const inButton = nameSortRef.current && nameSortRef.current.contains(event.target);
+      const inMenu = nameSortMenuRef.current && nameSortMenuRef.current.contains(event.target);
+      if (!inButton && !inMenu) setNameSortOpen(false);
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') setNameSortOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [nameSortOpen]);
+
   // Use ref and AbortController to prevent double API calls (React StrictMode in development)
   const abortControllerRef = useRef(null);
   const isFetchingRef = useRef(false);
@@ -534,7 +597,7 @@ const ServiceDashboard = () => {
       setServicesError('');
 
       try {
-        const url = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?page_size=${ITEMS_PER_PAGE}`;
+        const url = servicesListUrl();
         if (signal.aborted) return;
         const response = await axios.get(url, {
           headers: { Authorization: `Bearer ${accessToken}` },
@@ -544,13 +607,7 @@ const ServiceDashboard = () => {
         const data = response.data;
         const list = Array.isArray(data) ? data : (data?.results || data?.data || []);
         setAdminServices(list);
-        setServicesPagination({
-          next: data?.next || null,
-          previous: data?.previous || null,
-          count: data?.count ?? list.length,
-          total_pages: data?.total_pages ?? 1,
-          current_page: data?.current_page ?? 1,
-        });
+        setServicesPagination(servicesPaginationFrom(data, list.length, 1));
         isFetchingRef.current = false;
       } catch (error) {
         // Don't log or handle errors if request was aborted
@@ -585,7 +642,7 @@ const ServiceDashboard = () => {
     };
   }, []);
 
-  const loadServices = async (pageUrl = null) => {
+  const loadServices = async (pageUrl = null, filters = {}) => {
     const accessToken = localStorage.getItem('access_token');
     if (!accessToken) {
       setServicesError('Authorization token missing. Please log in again.');
@@ -597,7 +654,16 @@ const ServiceDashboard = () => {
     setLoadingMessage(pageUrl ? 'Loading page...' : 'Loading services...');
     setServicesError('');
 
-    const url = pageUrl || `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/?page_size=${ITEMS_PER_PAGE}`;
+    const page = pageUrl ? servicesPageFromUrl(pageUrl, servicesPagination.current_page || 1) : 1;
+    const url =
+      pageUrl ||
+      servicesListUrl({
+        page,
+        search: filters.search ?? serviceSearch,
+        status: filters.status ?? serviceStatus,
+        serviceType: filters.serviceType ?? serviceTypeFilter,
+        ordering: filters.ordering ?? serviceOrdering,
+      });
     try {
       const response = await axios.get(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -605,13 +671,7 @@ const ServiceDashboard = () => {
       const data = response.data;
       const list = Array.isArray(data) ? data : (data?.results || data?.data || []);
       setAdminServices(list);
-      setServicesPagination({
-        next: data?.next || null,
-        previous: data?.previous || null,
-        count: data?.count ?? list.length,
-        total_pages: data?.total_pages ?? 1,
-        current_page: data?.current_page ?? 1,
-      });
+      setServicesPagination(servicesPaginationFrom(data, list.length, page));
     } catch (error) {
       const errorMessage = error.response?.data?.message || 
                           error.response?.data?.detail || 
@@ -1200,6 +1260,77 @@ const ServiceDashboard = () => {
       )}
       
       <div className="max-w-7xl mx-auto">
+        <div className="mb-3 flex flex-col gap-2 lg:flex-row lg:items-center">
+          <div className="relative min-w-0 flex-1">
+            <FiSearch className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
+            <input
+              type="search"
+              value={serviceSearch}
+              onChange={(e) => setServiceSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  loadServices(null, { search: serviceSearch });
+                }
+              }}
+              placeholder="Search services..."
+              className="h-10 w-full rounded-lg border border-slate-300 bg-white py-0 pl-8 pr-3 text-base text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 sm:text-sm"
+              aria-label="Search services"
+            />
+          </div>
+          <label className="flex h-10 items-center gap-1.5 text-xs text-slate-600">
+            Status
+            <select
+              value={serviceStatus}
+              onChange={(e) => {
+                const next = e.target.value;
+                setServiceStatus(next);
+                loadServices(null, { status: next });
+              }}
+              className="h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              aria-label="Filter services by status"
+            >
+              <option value="all">All</option>
+              <option value="active">Active</option>
+              <option value="inactive">Inactive</option>
+            </select>
+          </label>
+          <label className="flex h-10 items-center gap-1.5 text-xs text-slate-600">
+            Type
+            <select
+              value={serviceTypeFilter}
+              onChange={(e) => {
+                const next = e.target.value;
+                setServiceTypeFilter(next);
+                loadServices(null, { serviceType: next });
+              }}
+              className="h-10 rounded-lg border border-slate-300 bg-white px-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              aria-label="Filter services by type"
+            >
+              <option value="">All</option>
+              {SERVICE_TYPE_OPTIONS.map((type) => (
+                <option key={type} value={type}>
+                  {type.replace(/_/g, ' ')}
+                </option>
+              ))}
+            </select>
+          </label>
+          {serviceSearch || serviceStatus !== 'all' || serviceTypeFilter || serviceOrdering ? (
+            <button
+              type="button"
+              onClick={() => {
+                setServiceSearch('');
+                setServiceStatus('all');
+                setServiceTypeFilter('');
+                setServiceOrdering('');
+                loadServices(null, { search: '', status: 'all', serviceType: '', ordering: '' });
+              }}
+              className="inline-flex h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
         <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
@@ -1259,7 +1390,68 @@ const ServiceDashboard = () => {
                             } ${col.id === 'actions' ? 'w-full justify-end' : ''}`}
                           >
                             <FiMoreVertical className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden />
-                            <span>{col.label}</span>
+                            {col.id === 'name' ? (
+                              <span className="relative inline-flex items-center gap-1" ref={nameSortRef}>
+                                <span>{col.label}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    setNameSortMenu({ top: rect.bottom + 4, left: rect.left });
+                                    setNameSortOpen((open) => !open);
+                                  }}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  className={`inline-flex h-8 w-8 items-center justify-center rounded-md hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                                    serviceOrdering ? 'text-indigo-700' : 'text-slate-500'
+                                  }`}
+                                  aria-label="Sort services by name"
+                                  aria-expanded={nameSortOpen}
+                                  aria-haspopup="menu"
+                                >
+                                  <FiFilter className="h-4 w-4" aria-hidden />
+                                </button>
+                                {nameSortOpen
+                                  ? createPortal(
+                                      <span
+                                        ref={nameSortMenuRef}
+                                        className="fixed z-[80] min-w-[7.5rem] rounded-lg border border-slate-200 bg-white p-1 shadow-lg"
+                                        style={{ top: nameSortMenu.top, left: nameSortMenu.left }}
+                                        role="menu"
+                                        aria-label="Name sort"
+                                      >
+                                        {[
+                                          { id: 'name', label: 'A to Z' },
+                                          { id: '-name', label: 'Z to A' },
+                                        ].map((opt) => (
+                                          <button
+                                            key={opt.id}
+                                            type="button"
+                                            role="menuitemradio"
+                                            aria-checked={serviceOrdering === opt.id}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setServiceOrdering(opt.id);
+                                              setNameSortOpen(false);
+                                              loadServices(null, { ordering: opt.id });
+                                            }}
+                                            className={`flex w-full rounded px-2 py-1.5 text-left text-xs font-medium normal-case tracking-normal ${
+                                              serviceOrdering === opt.id
+                                                ? 'bg-indigo-50 text-indigo-700'
+                                                : 'text-slate-700 hover:bg-slate-50'
+                                            }`}
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        ))}
+                                      </span>,
+                                      document.body
+                                    )
+                                  : null}
+                              </span>
+                            ) : (
+                              <span>{col.label}</span>
+                            )}
                           </span>
                         </th>
                       ))}
@@ -1409,7 +1601,11 @@ const ServiceDashboard = () => {
                 </table>
               </div>
             ) : (
-              <div className="rounded-lg bg-white p-8 text-center text-gray-600">No services found.</div>
+              <div className="rounded-lg bg-white p-8 text-center text-gray-600">
+                {serviceSearch || serviceStatus !== 'all' || serviceTypeFilter
+                  ? 'No matching services. Try a different search or filter.'
+                  : 'No services found.'}
+              </div>
             )}
         </div>
         {adminServices.length > 0 && (
