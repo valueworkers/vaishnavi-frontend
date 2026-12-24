@@ -28,6 +28,7 @@ const VENUE_COLUMNS = [
   { id: 'type', label: 'Type' },
   { id: 'locality', label: 'Locality' },
   { id: 'capacity', label: 'Capacity' },
+  { id: 'occupancy', label: 'Occupancy' },
   { id: 'facilities', label: 'Facilities' },
   { id: 'status', label: 'Status' },
   { id: 'actions', label: 'Actions', locked: true },
@@ -38,12 +39,130 @@ const DEFAULT_VENUE_COL_ORDER = VENUE_COLUMNS.map((c) => c.id);
 const VENUE_COL_VIS_KEY = 'venuesDashboard_columnVisibility';
 const VENUE_COL_ORDER_KEY = 'venuesDashboard_columnOrder';
 
+const OCCUPANCY_TYPES = [
+  'SINGLE',
+  'TWIN_SHARING',
+  'TRIPLE',
+  'QUADRUPLE',
+  'MULTIPLE_SHARING',
+];
+
+const OCCUPANCY_ALIASES = {
+  DOUBLE: 'TWIN_SHARING',
+  DOUBLE_SHARING: 'TWIN_SHARING',
+};
+
+function canonicalOccupancyType(type) {
+  const key = String(type || '').trim().toUpperCase();
+  return OCCUPANCY_ALIASES[key] || key;
+}
+
+function occupancyLabel(type) {
+  return String(type || '')
+    .split('_')
+    .filter(Boolean)
+    .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+function readOccupancyTypes(raw) {
+  const source = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? [raw]
+      : [];
+  const rows = [];
+  const seen = new Set();
+  source.forEach((item) => {
+    if (!item || typeof item !== 'object') return;
+    Object.entries(item).forEach(([type, value]) => {
+      const key = canonicalOccupancyType(type);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      rows.push({ type: key, value: value == null || value === '' ? '' : String(value) });
+    });
+  });
+  return rows;
+}
+
+function occupancyPayload(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter((row) => row?.type)
+    .map((row) => {
+      const n = Number(row.value);
+      return { [canonicalOccupancyType(row.type)]: Number.isFinite(n) ? n : 0 };
+    });
+}
+
+function occupancyTotal(rows) {
+  return (Array.isArray(rows) ? rows : []).reduce((sum, row) => {
+    const n = Number(row?.value);
+    return sum + (Number.isFinite(n) ? n : 0);
+  }, 0);
+}
+
+function occupancyText(venue) {
+  const rows = readOccupancyTypes(venue?.occupancy_types || venue?.occupancyTypes);
+  if (!rows.length) return '—';
+  return rows
+    .map((row) => `${occupancyLabel(row.type)} ${row.value === '' ? '—' : row.value}`)
+    .join(' · ');
+}
+
+function OccupancyTypesField({ value, onChange }) {
+  const rows = Array.isArray(value) ? value : [];
+  const extras = rows.map((row) => row.type).filter((type) => type && !OCCUPANCY_TYPES.includes(type));
+  const options = [...OCCUPANCY_TYPES, ...extras];
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-1 block text-sm font-medium text-gray-700">Occupancy types</legend>
+      <div className="flex flex-col gap-1.5">
+        {options.map((type) => {
+          const row = rows.find((item) => item.type === type);
+          const checked = Boolean(row);
+          return (
+            <div key={type} className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm text-gray-700 sm:min-h-0">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => {
+                    onChange(
+                      checked
+                        ? rows.filter((item) => item.type !== type)
+                        : [...rows, { type, value: '' }]
+                    );
+                  }}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                {occupancyLabel(type)}
+              </label>
+              {checked ? (
+                <input
+                  type="number"
+                  min="0"
+                  value={row.value}
+                  onChange={(e) =>
+                    onChange(rows.map((item) => (item.type === type ? { ...item, value: e.target.value } : item)))
+                  }
+                  className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-base text-slate-900 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 sm:text-xs"
+                  aria-label={`${occupancyLabel(type)} value`}
+                  placeholder="Value"
+                />
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
 function venueFacilitiesText(venue) {
-  const rooms = Number(venue.rooms) || 0;
   const floors = Number(venue.floors) || 0;
   const bike = Number(venue.bikeParking) || 0;
   const car = Number(venue.carParking) || 0;
-  return `Rooms ${rooms} - Floors ${floors} - Park 2W ${bike} - 4W ${car}`;
+  return `Floors ${floors} - Park 2W ${bike} - 4W ${car}`;
 }
 
 function venueTypeLabel(venue, venueTypeMap) {
@@ -289,6 +408,8 @@ const normalizeVenue = (venue) => {
     
     // Capacity
     capacity: venue.capacity || 0,
+    occupancy_types: Array.isArray(venue.occupancy_types) ? venue.occupancy_types : [],
+    occupancyTypes: readOccupancyTypes(venue.occupancy_types),
     
     // Rooms and Floors
     rooms: venue.rooms || 0,
@@ -337,6 +458,7 @@ const VenuesDashboard = () => {
     name: '',
     description: '',
     capacity: '',
+    occupancyTypes: [],
     locality: '',
     locality_type: '',
     city: '',
@@ -670,6 +792,7 @@ const VenuesDashboard = () => {
       Type: venueTypeLabel(v, venueTypeMap),
       Locality: v.locality || '',
       Capacity: v.capacity ?? '',
+      Occupancy: occupancyText(v),
       Facilities: venueFacilitiesText(v),
       Status: v.enabled === false ? 'Inactive' : 'Active',
       City: v.city || '',
@@ -711,7 +834,8 @@ const VenuesDashboard = () => {
   const handleFormInputChange = (field, value) => {
     setVenueFormData(prev => ({
       ...prev,
-      [field]: value
+      [field]: value,
+      ...(field === 'occupancyTypes' ? { capacity: String(occupancyTotal(value)) } : {}),
     }));
   };
 
@@ -741,6 +865,7 @@ const VenuesDashboard = () => {
       name: '',
       description: '',
       capacity: '',
+      occupancyTypes: [],
       locality: '',
       locality_type: '',
       city: '',
@@ -807,7 +932,8 @@ const VenuesDashboard = () => {
       setVenueFormData({
         name: normalizedVenue.name || '',
         description: normalizedVenue.description || '',
-        capacity: normalizedVenue.capacity !== undefined && normalizedVenue.capacity !== null ? String(normalizedVenue.capacity) : '',
+        occupancyTypes: readOccupancyTypes(normalizedVenue.occupancy_types || venueData.occupancy_types),
+        capacity: String(occupancyTotal(readOccupancyTypes(normalizedVenue.occupancy_types || venueData.occupancy_types))),
         locality: normalizedVenue.locality || normalizedVenue.location?.locality || '',
         locality_type: normalizedVenue.location_type || normalizedVenue.locality_type || '',
         city: normalizedVenue.city || normalizedVenue.location?.city || '',
@@ -968,8 +1094,18 @@ const VenuesDashboard = () => {
   };
 
   const saveVenue = async () => {
-    if (!venueFormData.name || !venueFormData.capacity) {
-      showAlert('Please fill in all required fields (Name, Capacity)', 'warning')
+    if (!venueFormData.name) {
+      showAlert('Please fill in the venue name.', 'warning')
+      return
+    }
+
+    const occupancyRows = Array.isArray(venueFormData.occupancyTypes) ? venueFormData.occupancyTypes : [];
+    if (occupancyRows.some((row) => row?.type && (row.value === '' || !Number.isFinite(Number(row.value)) || Number(row.value) < 0))) {
+      showAlert('Enter a value of 0 or more for each selected occupancy type.', 'warning')
+      return
+    }
+    if (!occupancyRows.length || occupancyTotal(occupancyRows) <= 0) {
+      showAlert('Select occupancy types and enter counts. Capacity is the total of those counts.', 'warning')
       return
     }
 
@@ -998,13 +1134,7 @@ const VenuesDashboard = () => {
         ? convertAmenitiesToAPI(venueFormData.amenities)
         : (selectedVenueForEdit?.amenities ? convertAmenitiesToAPI(Array.isArray(selectedVenueForEdit.amenities) ? selectedVenueForEdit.amenities : []) : []);
 
-      // Parse capacity with proper validation
-      const capacityValue = venueFormData.capacity === '' || venueFormData.capacity === null || venueFormData.capacity === undefined
-        ? 0
-        : (() => {
-            const parsed = parseInt(String(venueFormData.capacity).trim(), 10);
-            return isNaN(parsed) ? 0 : parsed;
-          })();
+      const capacityValue = occupancyTotal(venueFormData.occupancyTypes);
 
       // Separate File objects from URL strings in photos
       const photoFiles = venueFormData.new_photos.filter(photo => photo instanceof File);
@@ -1016,7 +1146,6 @@ const VenuesDashboard = () => {
       formData.append('name', venueFormData.name);
       formData.append('description', venueFormData.description || `A beautiful venue for ${venueFormData.venueType || 'events'}`);
       formData.append('capacity', capacityValue);
-      formData.append('rooms', venueFormData.rooms === '' ? 0 : (isNaN(parseInt(venueFormData.rooms)) ? 0 : parseInt(venueFormData.rooms)));
       formData.append('floors', venueFormData.floors === '' ? 0 : (isNaN(parseInt(venueFormData.floors)) ? 0 : parseInt(venueFormData.floors)));
       formData.append('is_active', venueFormData.enabled !== false);
 
@@ -1038,6 +1167,7 @@ const VenuesDashboard = () => {
 
       // Add arrays as JSON strings
       formData.append('amenities', JSON.stringify(amenities));
+      formData.append('occupancy_types', JSON.stringify(occupancyPayload(venueFormData.occupancyTypes)));
 
       // Add photo files to FormData
       photoFiles.forEach((photoFile, index) => {
@@ -1652,6 +1782,11 @@ const VenuesDashboard = () => {
                     </span>
                   ),
                   capacity: <span className="whitespace-nowrap">{venue.capacity ?? '—'}</span>,
+                  occupancy: (
+                    <span className="block max-w-[16rem] whitespace-normal break-words leading-snug" title={occupancyText(venue)}>
+                      {occupancyText(venue)}
+                    </span>
+                  ),
                   facilities: (
                     <span
                       className="block max-w-[14rem] text-[11px] leading-snug text-slate-600"
@@ -1870,15 +2005,22 @@ const VenuesDashboard = () => {
                   rows="3"
                 />
               </div>
+              <OccupancyTypesField
+                value={venueFormData.occupancyTypes}
+                onChange={(next) => handleFormInputChange('occupancyTypes', next)}
+              />
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Capacity *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Capacity</label>
                 <input
                   type="number"
                   value={venueFormData.capacity}
-                  onChange={(e) => handleFormInputChange('capacity', e.target.value)}
-                  className="w-full px-3 py-2 border rounded-md text-black"
-                  placeholder="Enter capacity"
+                  readOnly
+                  className="w-full cursor-not-allowed rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-black"
+                  aria-describedby="venue-add-capacity-help"
                 />
+                <p id="venue-add-capacity-help" className="mt-1 text-xs text-slate-500">
+                  Total of the occupancy counts.
+                </p>
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Building Name <span className="text-red-500">*</span></label>
@@ -1987,27 +2129,15 @@ const VenuesDashboard = () => {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Rooms</label>
-                  <input
-                    type="number"
-                    value={venueFormData.rooms}
-                    onChange={(e) => handleFormInputChange('rooms', e.target.value)}
-                    className="w-full px-3 py-2 border rounded-md text-black"
-                    placeholder="Rooms"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Floors</label>
-                  <input
-                    type="number"
-                    value={venueFormData.floors}
-                    onChange={(e) => handleFormInputChange('floors', e.target.value)}
-                    className="w-full px-3 py-2 border rounded-md text-black"
-                    placeholder="Floors"
-                  />
-                </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Floors</label>
+                <input
+                  type="number"
+                  value={venueFormData.floors}
+                  onChange={(e) => handleFormInputChange('floors', e.target.value)}
+                  className="w-full px-3 py-2 border rounded-md text-black"
+                  placeholder="Floors"
+                />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -2258,14 +2388,22 @@ const VenuesDashboard = () => {
                   rows="3"
                 />
               </div>
+              <OccupancyTypesField
+                value={venueFormData.occupancyTypes}
+                onChange={(next) => handleFormInputChange('occupancyTypes', next)}
+              />
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Capacity *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Capacity</label>
                 <input
                   type="number"
                   value={venueFormData.capacity}
-                  onChange={(e) => handleFormInputChange('capacity', e.target.value)}
-                  className="w-full px-3 py-2 border rounded-md text-black"
+                  readOnly
+                  className="w-full cursor-not-allowed rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-black"
+                  aria-describedby="venue-edit-capacity-help"
                 />
+                <p id="venue-edit-capacity-help" className="mt-1 text-xs text-slate-500">
+                  Total of the occupancy counts.
+                </p>
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Building Name <span className="text-red-500">*</span></label>
@@ -2374,25 +2512,14 @@ const VenuesDashboard = () => {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Rooms</label>
-                  <input
-                    type="number"
-                    value={venueFormData.rooms}
-                    onChange={(e) => handleFormInputChange('rooms', e.target.value)}
-                    className="w-full px-3 py-2 border rounded-md text-black"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Floors</label>
-                  <input
-                    type="number"
-                    value={venueFormData.floors}
-                    onChange={(e) => handleFormInputChange('floors', e.target.value)}
-                    className="w-full px-3 py-2 border rounded-md text-black"
-                  />
-                </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Floors</label>
+                <input
+                  type="number"
+                  value={venueFormData.floors}
+                  onChange={(e) => handleFormInputChange('floors', e.target.value)}
+                  className="w-full px-3 py-2 border rounded-md text-black"
+                />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

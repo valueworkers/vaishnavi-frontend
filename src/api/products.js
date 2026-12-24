@@ -68,6 +68,16 @@ export async function listProductCategories() {
   return parseJson(res)
 }
 
+export async function createProductCategory(payload) {
+  const res = await fetch('/api/products/categories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await parseJson(res)
+  return data?.category || data
+}
+
 export async function uploadProductMedia({ fileName, mimeType, data }) {
   const res = await fetch('/api/products/media', {
     method: 'POST',

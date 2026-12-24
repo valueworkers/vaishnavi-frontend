@@ -1,4 +1,5 @@
 import {
+  createCategory,
   createProduct,
   deleteProduct,
   getProduct,
@@ -78,6 +79,13 @@ export async function handleProductsRequest(req, res) {
     if (method === 'GET' && parts[0] === 'categories' && parts.length === 1) {
       const data = await listCategories()
       return sendJson(res, 200, data)
+    }
+
+    // POST /api/products/categories
+    if (method === 'POST' && parts[0] === 'categories' && parts.length === 1) {
+      const body = await readBody(req)
+      const data = await createCategory(body)
+      return sendJson(res, 201, { category: data })
     }
 
     // POST /api/products/media

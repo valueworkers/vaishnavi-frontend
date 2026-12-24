@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import * as XLSX from 'xlsx'
 import {
   FiChevronDown,
   FiChevronRight,
@@ -16,6 +17,7 @@ import {
   createProduct,
   deleteProduct,
   getProduct,
+  createProductCategory,
   listProductCategories,
   listProducts,
   updateProduct,
@@ -130,6 +132,14 @@ const CATALOG_SOURCE_META = {
   },
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
 function formatMoney(value) {
   if (value == null || value === '') return '—'
   if (typeof value === 'object' && value !== null) {
@@ -224,6 +234,39 @@ function preferredCategory(product, categories, allProductsId) {
   )
 }
 
+function wixExportText(product, colId, categories, allProductsId) {
+  if (colId === 'product') return product?.name || '—'
+  if (colId === 'category') return categoryLabel(product, categories, allProductsId)
+  if (colId === 'brand') return product?.brand || '—'
+  if (colId === 'price') {
+    const sell =
+      product?.priceMax && Number(product.priceMax) !== Number(product.price)
+        ? `${formatMoney(product.price)} - ${formatMoney(product.priceMax)}`
+        : formatMoney(product?.price)
+    const compare =
+      product?.compareAtPrice != null && Number(product.compareAtPrice) > 0
+        ? `${formatMoney(product.compareAtPrice)} `
+        : ''
+    return `${compare}${sell}`.trim()
+  }
+  if (colId === 'stock') {
+    const visibility = product?.visible === false ? 'Hidden' : 'Visible'
+    const stock =
+      typeof product?.inStock === 'boolean'
+        ? product.inStock
+          ? 'In stock'
+          : 'Out of stock'
+        : product?.stockQuantity == null
+          ? 'In stock'
+          : Number(product.stockQuantity) > 0
+            ? 'In stock'
+            : 'Out of stock'
+    const qty = product?.stockQuantity != null && product.stockQuantity !== '' ? ` (${product.stockQuantity})` : ''
+    return `${visibility} · ${stock}${qty}`
+  }
+  return '—'
+}
+
 function categoryLabel(product, categories, allProductsId) {
   const preferred = preferredCategory(product, categories, allProductsId)
   if (preferred) return preferred.path || preferred.name
@@ -256,11 +299,119 @@ function cartesianVariants(options, basePrice = '', baseCompare = '', baseStock 
     compareAtPrice: baseCompare || '',
     stockQuantity: baseStock !== '' ? Number(baseStock) : 0,
     sku: '',
+    visible: true,
   }))
+}
+
+function variantKey(variant) {
+  return (variant?.choices || []).map((c) => `${c.optionName}=${c.choiceName}`).join('|')
+}
+
+function keepVariantState(next, prev) {
+  const previous = new Map((prev || []).map((row) => [variantKey(row), row]))
+  return next.map((row) => {
+    const old = previous.get(variantKey(row))
+    if (!old) return row
+    return { ...row, id: old.id, visible: old.visible !== false }
+  })
+}
+
+function decodeHtmlEntities(text) {
+  return String(text)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCharCode(parseInt(code, 16)))
+}
+
+function htmlToPlain(value) {
+  const raw = String(value || '')
+  if (!/<[a-z!/]/i.test(raw) && !/&(?:[a-z]+|#\d+|#x[0-9a-f]+);/i.test(raw)) return raw.trim()
+  return decodeHtmlEntities(
+    raw
+      .replace(/<\s*br\s*\/?>/gi, '\n')
+      .replace(/<\/\s*(p|div|h[1-6]|li|tr)\s*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
+function plainDescription(value) {
+  if (value == null || value === '') return ''
+  if (typeof value === 'string') return htmlToPlain(value)
+  if (typeof value !== 'object') return htmlToPlain(String(value))
+  const parts = []
+  const walk = (node) => {
+    if (node == null) return
+    if (typeof node === 'string') {
+      parts.push(node)
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach(walk)
+      return
+    }
+    const text = node.textData?.text || node.text
+    if (text) parts.push(String(text))
+    if (Array.isArray(node.nodes)) node.nodes.forEach(walk)
+  }
+  walk(value.nodes || value)
+  return decodeHtmlEntities(parts.join(' ')).replace(/\s+/g, ' ').trim()
 }
 
 function variantLabel(v) {
   return (v.choices || []).map((c) => `${c.optionName}: ${c.choiceName}`).join(' · ') || 'Default'
+}
+
+function variantStockText(v) {
+  if (v.stockQuantity != null && v.stockQuantity !== '') return String(v.stockQuantity)
+  if (v.inStock === true) return 'In stock'
+  if (v.inStock === false) return 'Out of stock'
+  return '—'
+}
+
+function WixVariantDetails({ detail }) {
+  const variants = Array.isArray(detail?.variants) ? detail.variants : []
+  return (
+    <div className="space-y-2">
+      {plainDescription(detail?.description) ? (
+        <p className="whitespace-pre-line text-xs text-slate-600">{plainDescription(detail.description)}</p>
+      ) : null}
+      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table className="min-w-full text-left text-[11px] text-slate-700">
+          <thead className="bg-slate-100 text-[10px] font-semibold uppercase text-slate-600">
+            <tr>
+              <th className="px-2 py-1.5">Variant</th>
+              <th className="px-2 py-1.5">SKU</th>
+              <th className="px-2 py-1.5">Price</th>
+              <th className="px-2 py-1.5">Compare at</th>
+              <th className="px-2 py-1.5">Stock</th>
+              <th className="px-2 py-1.5">Visible</th>
+            </tr>
+          </thead>
+          <tbody>
+            {variants.map((v, idx) => (
+              <tr key={v.id || idx} className="border-t border-slate-100">
+                <td className="px-2 py-1.5 font-medium text-slate-900">{variantLabel(v)}</td>
+                <td className="px-2 py-1.5">{v.sku || '—'}</td>
+                <td className="px-2 py-1.5">{formatMoney(v.price)}</td>
+                <td className="px-2 py-1.5">{v.compareAtPrice ? formatMoney(v.compareAtPrice) : '—'}</td>
+                <td className="px-2 py-1.5">{variantStockText(v)}</td>
+                <td className="px-2 py-1.5">{v.visible === false ? 'Hidden' : 'Visible'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
 }
 
 export default function ResourcesPage() {
@@ -293,6 +444,9 @@ export default function ResourcesPage() {
   const [saving, setSaving] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [formError, setFormError] = useState('')
+  const [newCategoryOpen, setNewCategoryOpen] = useState(false)
+  const [newCategoryName, setNewCategoryName] = useState('')
+  const [creatingCategory, setCreatingCategory] = useState(false)
   const [removeVariantIdx, setRemoveVariantIdx] = useState(null)
 
   const [deleteTarget, setDeleteTarget] = useState(null)
@@ -305,6 +459,7 @@ export default function ResourcesPage() {
   const chooserRef = useRef(null)
   const firstFieldRef = useRef(null)
   const fileInputRef = useRef(null)
+  const [exportError, setExportError] = useState('')
 
   const visibleColumns = useMemo(
     () =>
@@ -313,6 +468,92 @@ export default function ResourcesPage() {
       ),
     [columnOrder, columnVisibility]
   )
+
+  const exportColumnIds = useMemo(
+    () => visibleColumns.filter((id) => id !== 'expand' && id !== 'actions'),
+    [visibleColumns]
+  )
+
+  const exportPdf = useCallback(() => {
+    if (!exportColumnIds.length) {
+      setExportError('Keep at least one data column visible before exporting.')
+      return
+    }
+    if (!products.length) {
+      setExportError('No products to export.')
+      return
+    }
+    setExportError('')
+    const printWindow = window.open('', '_blank', 'width=1100,height=800')
+    if (!printWindow) {
+      setExportError('Unable to open print window. Please allow popups.')
+      return
+    }
+    const headers = exportColumnIds
+      .map((id) => `<th>${escapeHtml(WIX_COLUMN_LABEL[id] || id)}</th>`)
+      .join('')
+    const body = products
+      .map((product) => {
+        const cells = exportColumnIds
+          .map((id) => `<td>${escapeHtml(wixExportText(product, id, categories, allProductsId))}</td>`)
+          .join('')
+        return `<tr>${cells}</tr>`
+      })
+      .join('')
+    printWindow.document.write(`
+      <html>
+        <head>
+          <title>Wix resources</title>
+          <style>
+            body { font-family: Arial, sans-serif; padding: 24px; color: #0f172a; }
+            h2 { margin: 0 0 8px; font-size: 18px; }
+            p { margin: 0 0 16px; color: #475569; font-size: 12px; }
+            table { width: 100%; border-collapse: collapse; font-size: 11px; }
+            th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+            th { background: #f1f5f9; font-weight: 700; }
+          </style>
+        </head>
+        <body>
+          <h2>Wix resources</h2>
+          <p>${products.length} product(s) · ${exportColumnIds.length} column(s)</p>
+          <table>
+            <thead><tr>${headers}</tr></thead>
+            <tbody>${body}</tbody>
+          </table>
+        </body>
+      </html>
+    `)
+    printWindow.document.close()
+    printWindow.focus()
+    printWindow.print()
+  }, [exportColumnIds, products, categories, allProductsId])
+
+  const exportExcel = useCallback(() => {
+    if (!exportColumnIds.length) {
+      setExportError('Keep at least one data column visible before exporting.')
+      return
+    }
+    if (!products.length) {
+      setExportError('No products to export.')
+      return
+    }
+    setExportError('')
+    try {
+      const headerRow = exportColumnIds.map((id) => WIX_COLUMN_LABEL[id] || id)
+      const dataRows = products.map((product) =>
+        exportColumnIds.map((id) => {
+          const text = wixExportText(product, id, categories, allProductsId)
+          return text === '—' ? '' : text
+        })
+      )
+      const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
+      const workbook = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Wix resources')
+      XLSX.writeFile(workbook, 'wix-resources.xlsx')
+    } catch {
+      setExportError('Unable to export Excel file.')
+    }
+  }, [exportColumnIds, products, categories, allProductsId])
 
   useEffect(() => {
     try {
@@ -429,19 +670,23 @@ export default function ResourcesPage() {
     setEditingId(null)
     setForm({ ...EMPTY_FORM, categoryId: filterCategoryId || '' })
     setFormError('')
+    setNewCategoryOpen(false)
+    setNewCategoryName('')
     setModalOpen(true)
   }
 
   const openEdit = async (product) => {
     setEditingId(product.id)
     setFormError('')
+    setNewCategoryOpen(false)
+    setNewCategoryName('')
     setModalOpen(true)
     const listCat = preferredCategory(product, categories, allProductsId)
     setForm({
       ...EMPTY_FORM,
       name: product.name || '',
       brand: product.brand || '',
-      plainDescription: product.description || '',
+      plainDescription: plainDescription(product.description),
       categoryId: listCat?.id || filterCategoryId || '',
       visible: product.visible !== false,
       price: product.price || '',
@@ -454,7 +699,7 @@ export default function ResourcesPage() {
       const detailCat = preferredCategory(detail, categories, allProductsId)
       setForm({
         name: detail.name || '',
-        plainDescription: detail.description || detail.plainDescription || '',
+        plainDescription: plainDescription(detail.description || detail.plainDescription),
         brand: detail.brand || '',
         categoryId: detailCat?.id || listCat?.id || '',
         visible: detail.visible !== false,
@@ -555,7 +800,10 @@ export default function ResourcesPage() {
         if (o.choices.includes(choice)) return o
         return { ...o, choices: [...o.choices, choice] }
       })
-      const variants = cartesianVariants(options, prev.price, prev.compareAtPrice, prev.stockQuantity)
+      const variants = keepVariantState(
+        cartesianVariants(options, prev.price, prev.compareAtPrice, prev.stockQuantity),
+        prev.variants
+      )
       return { ...prev, options, variants, choiceDraft: '' }
     })
   }
@@ -563,8 +811,44 @@ export default function ResourcesPage() {
   const rebuildVariants = () => {
     setForm((prev) => ({
       ...prev,
-      variants: cartesianVariants(prev.options, prev.price, prev.compareAtPrice, prev.stockQuantity),
+      variants: keepVariantState(
+        cartesianVariants(prev.options, prev.price, prev.compareAtPrice, prev.stockQuantity),
+        prev.variants
+      ),
     }))
+  }
+
+  const onAddCategory = async () => {
+    const name = newCategoryName.trim()
+    if (!name) {
+      setFormError('Enter a category name.')
+      return
+    }
+    const existing = categories.find(
+      (c) => !c.isAllProducts && String(c.name || '').toLowerCase() === name.toLowerCase()
+    )
+    if (existing?.id) {
+      setForm((p) => ({ ...p, categoryId: existing.id }))
+      setNewCategoryOpen(false)
+      setNewCategoryName('')
+      setFormError('')
+      return
+    }
+    setCreatingCategory(true)
+    setFormError('')
+    try {
+      const created = await createProductCategory({ name })
+      if (!created?.id) throw new Error('Could not add that category.')
+      await loadCategories()
+      setCategories((prev) => (prev.some((c) => String(c.id) === String(created.id)) ? prev : [...prev, created]))
+      setForm((p) => ({ ...p, categoryId: created.id }))
+      setNewCategoryOpen(false)
+      setNewCategoryName('')
+    } catch {
+      setFormError('Could not add that category. Please try again.')
+    } finally {
+      setCreatingCategory(false)
+    }
   }
 
   const onSave = async (e) => {
@@ -618,6 +902,13 @@ export default function ResourcesPage() {
         text: editingId ? 'Product updated.' : 'Product created.',
       })
       await loadProducts()
+      if (expandedId) {
+        try {
+          setExpandedDetail(await getProduct(expandedId))
+        } catch {
+          setExpandedDetail(null)
+        }
+      }
     } catch (err) {
       setFormError(friendlyError(err))
     } finally {
@@ -685,9 +976,14 @@ export default function ResourcesPage() {
               <p className="line-clamp-2 font-medium text-slate-900">{product.name || '—'}</p>
               <div className="mt-0.5 flex flex-wrap gap-1">
                 {product.variantsCount > 0 ? (
-                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
+                  <button
+                    type="button"
+                    onClick={() => toggleExpand(product)}
+                    className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                    aria-expanded={expandedId === product.id}
+                  >
                     {product.variantsCount} variants
-                  </span>
+                  </button>
                 ) : null}
                 {product.visible === false ? (
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
@@ -787,18 +1083,7 @@ export default function ResourcesPage() {
                   Loading variants…
                 </div>
               ) : expandedDetail?.variants?.length ? (
-                <ul className="space-y-1.5 text-xs text-slate-700">
-                  {expandedDetail.variants.map((v, idx) => (
-                    <li
-                      key={v.id || idx}
-                      className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5"
-                    >
-                      <span className="font-medium text-slate-900">{variantLabel(v)}</span>
-                      <span>{formatMoney(v.price)}</span>
-                      <span className="text-slate-500">Stock: {v.stockQuantity ?? '—'}</span>
-                    </li>
-                  ))}
-                </ul>
+                <WixVariantDetails detail={expandedDetail} />
               ) : (
                 <p className="text-xs text-slate-500">No variant details.</p>
               )}
@@ -959,9 +1244,31 @@ export default function ResourcesPage() {
             </div>
           ) : null}
         </div>
+        <button
+          type="button"
+          onClick={exportPdf}
+          disabled={loading || products.length === 0}
+          className="rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Export PDF
+        </button>
+        <button
+          type="button"
+          onClick={exportExcel}
+          disabled={loading || products.length === 0}
+          className="rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Export Excel
+        </button>
       </form>
 
       {banner && <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>}
+
+      {exportError ? (
+        <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
+          {exportError}
+        </div>
+      ) : null}
 
       {loading ? (
         <div className={`${tableWrapClass} hidden overflow-x-auto md:block`}>
@@ -1053,12 +1360,13 @@ export default function ResourcesPage() {
                   </div>
                   {expandedId === product.id ? (
                     <div className="mt-2 border-t border-stone-100 pt-2 text-xs text-slate-600">
-                      {expandLoading ? 'Loading…' : null}
-                      {(expandedDetail?.variants || []).map((v, idx) => (
-                        <p key={v.id || idx}>
-                          {variantLabel(v)} · {formatMoney(v.price)} · stock {v.stockQuantity ?? '—'}
-                        </p>
-                      ))}
+                      {expandLoading ? (
+                        'Loading…'
+                      ) : expandedDetail?.variants?.length ? (
+                        <WixVariantDetails detail={expandedDetail} />
+                      ) : (
+                        <p>No variant details.</p>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -1207,21 +1515,62 @@ export default function ResourcesPage() {
               <label htmlFor="res-cat" className={labelClass}>
                 Category
               </label>
-              <select
-                id="res-cat"
-                value={form.categoryId}
-                onChange={(e) => setForm((p) => ({ ...p, categoryId: e.target.value }))}
-                className={fieldClass}
-              >
-                <option value="">None</option>
-                {categories
-                  .filter((c) => !c.isAllProducts)
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.path || c.name}
-                    </option>
-                  ))}
-              </select>
+              <div className="flex gap-2">
+                <select
+                  id="res-cat"
+                  value={form.categoryId}
+                  onChange={(e) => setForm((p) => ({ ...p, categoryId: e.target.value }))}
+                  className={fieldClass}
+                >
+                  <option value="">None</option>
+                  {categories
+                    .filter((c) => !c.isAllProducts)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.path || c.name}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  className={btnSecondary}
+                  disabled={saving || creatingCategory}
+                  onClick={() => {
+                    setNewCategoryOpen((open) => !open)
+                    setFormError('')
+                  }}
+                >
+                  New
+                </button>
+              </div>
+              {newCategoryOpen ? (
+                <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                  <input
+                    id="res-new-cat"
+                    value={newCategoryName}
+                    maxLength={80}
+                    placeholder="New category name"
+                    aria-label="New category name"
+                    disabled={creatingCategory}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        onAddCategory()
+                      }
+                    }}
+                    className={fieldClass}
+                  />
+                  <button
+                    type="button"
+                    className={btnSecondary}
+                    disabled={creatingCategory || saving}
+                    onClick={onAddCategory}
+                  >
+                    {creatingCategory ? 'Adding…' : 'Add category'}
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
           <div>
@@ -1286,6 +1635,9 @@ export default function ResourcesPage() {
             />
             <label htmlFor="res-visible" className="text-xs text-slate-700">
               Visible
+              <span className="mt-0.5 block text-[11px] font-normal text-slate-500">
+                Checked shows this product in the Wix store. Unchecked hides it from customers.
+              </span>
             </label>
           </div>
           <div className="flex items-center justify-between rounded-lg border border-stone-200 px-3 py-2">
@@ -1301,7 +1653,12 @@ export default function ResourcesPage() {
                 setForm((p) => ({
                   ...p,
                   hasOptions: !p.hasOptions,
-                  variants: !p.hasOptions ? cartesianVariants(p.options, p.price, p.compareAtPrice, p.stockQuantity) : [],
+                  variants: !p.hasOptions
+                    ? keepVariantState(
+                        cartesianVariants(p.options, p.price, p.compareAtPrice, p.stockQuantity),
+                        p.variants
+                      )
+                    : [],
                 }))
               }
               className={`relative h-6 w-11 rounded-full transition-colors ${
@@ -1379,7 +1736,10 @@ export default function ResourcesPage() {
                           return {
                             ...p,
                             options,
-                            variants: cartesianVariants(options, p.price, p.compareAtPrice, p.stockQuantity),
+                            variants: keepVariantState(
+                              cartesianVariants(options, p.price, p.compareAtPrice, p.stockQuantity),
+                              p.variants
+                            ),
                           }
                         })
                       }
@@ -1403,7 +1763,10 @@ export default function ResourcesPage() {
                               return {
                                 ...p,
                                 options,
-                                variants: cartesianVariants(options, p.price, p.compareAtPrice, p.stockQuantity),
+                                variants: keepVariantState(
+                                  cartesianVariants(options, p.price, p.compareAtPrice, p.stockQuantity),
+                                  p.variants
+                                ),
                               }
                             })
                           }
@@ -1512,6 +1875,25 @@ export default function ResourcesPage() {
                     >
                       Remove
                     </button>
+                    <label className="col-span-2 flex min-h-11 items-center gap-2 text-[11px] text-slate-700 sm:col-span-5 sm:min-h-0">
+                      <input
+                        type="checkbox"
+                        checked={v.visible !== false}
+                        onChange={(e) =>
+                          setForm((p) => ({
+                            ...p,
+                            variants: p.variants.map((row, i) =>
+                              i === idx ? { ...row, visible: e.target.checked } : row
+                            ),
+                          }))
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      Visible
+                      <span className="font-normal text-slate-500">
+                        {v.visible === false ? 'Hidden from the store' : 'Shown in the store'}
+                      </span>
+                    </label>
                   </div>
                 ))}
               </div>

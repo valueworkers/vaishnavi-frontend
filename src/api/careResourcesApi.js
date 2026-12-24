@@ -802,6 +802,8 @@ export async function listResourceInvoices({
   status,
   year,
   month,
+  issueDateGte,
+  issueDateLte,
   search,
   ordering = '-issue_date',
 } = {}) {
@@ -814,6 +816,8 @@ export async function listResourceInvoices({
       status: status || undefined,
       year: year || undefined,
       month: month || undefined,
+      issue_date__gte: issueDateGte || undefined,
+      issue_date__lte: issueDateLte || undefined,
       search: search || undefined,
       ordering: ordering || undefined,
     },

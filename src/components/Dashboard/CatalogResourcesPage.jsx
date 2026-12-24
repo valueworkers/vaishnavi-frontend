@@ -57,42 +57,38 @@ const ACTIVE_FILTERS = [
 ]
 const LS_ORDER = 'catalogResources_columnOrder'
 const LS_VIS = 'catalogResources_columnVisibility'
-const LS_VARIANT_ORDER = 'catalogResources_variantColumnOrder'
-
-const VARIANT_COLUMNS = [
-  { id: 'id', label: 'ID' },
-  { id: 'type', label: 'Type' },
-  { id: 'pack', label: 'Pack' },
-  { id: 'price', label: 'Price' },
-  { id: 'compare', label: 'Compare' },
-  { id: 'stock', label: 'Stock' },
-  { id: 'active', label: 'Active' },
-]
-const VARIANT_COLUMN_IDS = VARIANT_COLUMNS.map((c) => c.id)
-const VARIANT_COLUMN_LABEL = Object.fromEntries(VARIANT_COLUMNS.map((c) => [c.id, c.label]))
-
-function loadVariantColumnOrder() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LS_VARIANT_ORDER) || '[]')
-    if (!Array.isArray(raw) || !raw.length) return [...VARIANT_COLUMN_IDS]
-    const allowed = new Set(VARIANT_COLUMN_IDS)
-    const next = raw.filter((id) => allowed.has(id))
-    for (const id of VARIANT_COLUMN_IDS) {
-      if (!next.includes(id)) next.push(id)
-    }
-    return next
-  } catch {
-    return [...VARIANT_COLUMN_IDS]
-  }
+function catalogDescriptionText(value) {
+  const raw = String(value || '')
+  if (!raw) return ''
+  return raw
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|div|h[1-6]|li|tr)\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
 }
 
-function reorderVariantColumns(order, fromId, toId) {
-  if (!fromId || !toId || fromId === toId) return order
-  const next = order.filter((id) => id !== fromId)
-  const toIdx = next.indexOf(toId)
-  if (toIdx < 0) return order
-  next.splice(toIdx, 0, fromId)
-  return next
+function catalogVariantLabel(variant) {
+  const ov = variant?.option_values && typeof variant.option_values === 'object' ? variant.option_values : {}
+  const parts = Object.entries(ov)
+    .filter(([key, val]) => val && !/^wix/i.test(key))
+    .map(([key, val]) => `${key}: ${val}`)
+  if (parts.length) return parts.join(' · ')
+  return variant?.label || 'Default'
+}
+
+function catalogVariantStock(variant) {
+  const qty = variant?.availableQuantity ?? variant?.available_quantity ?? variant?.totalQuantity ?? variant?.total_quantity
+  if (qty != null && qty !== '') return String(qty)
+  return '—'
 }
 
 let variantKeySeq = 0
@@ -330,14 +326,13 @@ export default function CatalogResourcesPage({ headerActions = null }) {
   const [columnVisibility, setColumnVisibility] = useState(loadColumnVisibility)
   const [showColumnChooser, setShowColumnChooser] = useState(false)
   const [dragColId, setDragColId] = useState(null)
-  const [variantColumnOrder, setVariantColumnOrder] = useState(loadVariantColumnOrder)
-  const [dragVariantColId, setDragVariantColId] = useState(null)
   const [exportError, setExportError] = useState('')
   const chooserRef = useRef(null)
 
   const [expandedId, setExpandedId] = useState(null)
   const [expandedVariants, setExpandedVariants] = useState([])
   const [expandedPhotos, setExpandedPhotos] = useState([])
+  const [expandedDescription, setExpandedDescription] = useState('')
   const [expandLoading, setExpandLoading] = useState(false)
 
   const [modalOpen, setModalOpen] = useState(false)
@@ -441,14 +436,6 @@ export default function CatalogResourcesPage({ headerActions = null }) {
       /* ignore */
     }
   }, [columnVisibility])
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_VARIANT_ORDER, JSON.stringify(variantColumnOrder))
-    } catch {
-      /* ignore */
-    }
-  }, [variantColumnOrder])
 
   useEffect(() => {
     if (!showColumnChooser) return undefined
@@ -734,25 +721,24 @@ export default function CatalogResourcesPage({ headerActions = null }) {
       setExpandedId(null)
       setExpandedVariants([])
       setExpandedPhotos([])
+      setExpandedDescription('')
       return
     }
     setExpandedId(row.id)
     setExpandLoading(true)
     setExpandedPhotos(Array.isArray(row.photos) ? row.photos : [])
+    setExpandedDescription(row.description || '')
+    setExpandedVariants(Array.isArray(row.variants) ? row.variants : [])
     try {
-      if (row.variants?.length) {
-        setExpandedVariants(row.variants)
-      } else {
-        const list = await listResourceVariants(row.id)
-        setExpandedVariants(list)
-      }
-      if (!row.photos?.length) {
-        const detail = await getCatalogResource(row.id).catch(() => null)
-        if (detail?.photos?.length) setExpandedPhotos(detail.photos)
-      }
+      const detail = await getCatalogResource(row.id)
+      if (Array.isArray(detail?.variants)) setExpandedVariants(detail.variants)
+      if (detail?.description) setExpandedDescription(detail.description)
+      if (detail?.photos?.length) setExpandedPhotos(detail.photos)
     } catch (err) {
-      setExpandedVariants([])
-      setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load variants.') })
+      if (!row.variants?.length) {
+        setExpandedVariants([])
+        setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load variants.') })
+      }
     } finally {
       setExpandLoading(false)
     }
@@ -931,8 +917,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
               onClick={() => toggleExpand(row)}
               className="mt-0.5 inline-flex items-center gap-1 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
             >
-              {row.variants?.length || 'variants'}
-              <FiChevronDown className="h-3 w-3" aria-hidden />
+              {row.variants?.length ? `${row.variants.length} variants` : 'variants'}
             </button>
           ) : null}
         </div>
@@ -1252,148 +1237,74 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                                 Loading variants…
                               </p>
                             ) : (
-                              <div className="grid gap-4 lg:grid-cols-[1fr_auto]">
-                                <div className="min-w-0">
-                                  <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                    Variants
+                              <div className="space-y-2">
+                                {catalogDescriptionText(expandedDescription) ? (
+                                  <p className="whitespace-pre-line text-xs text-slate-600">
+                                    {catalogDescriptionText(expandedDescription)}
                                   </p>
-                                  {expandedVariants.length === 0 ? (
-                                    <p className="text-xs text-slate-500">No variants for this resource.</p>
-                                  ) : (
-                                    <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                                      <table className="min-w-full text-left text-[11px] text-slate-700">
-                                        <thead className="bg-slate-100 text-[10px] font-semibold uppercase text-slate-600">
-                                          <tr>
-                                            {variantColumnOrder.map((colId) => (
-                                              <th
-                                                key={colId}
-                                                draggable
-                                                onDragStart={(e) => {
-                                                  setDragVariantColId(colId)
-                                                  e.dataTransfer.effectAllowed = 'move'
-                                                }}
-                                                onDragEnd={() => setDragVariantColId(null)}
-                                                onDragOver={(e) => {
-                                                  if (!dragVariantColId || dragVariantColId === colId) return
-                                                  e.preventDefault()
-                                                  e.dataTransfer.dropEffect = 'move'
-                                                }}
-                                                onDrop={(e) => {
-                                                  e.preventDefault()
-                                                  setVariantColumnOrder((prev) =>
-                                                    reorderVariantColumns(prev, dragVariantColId, colId)
-                                                  )
-                                                  setDragVariantColId(null)
-                                                }}
-                                                className={`cursor-grab whitespace-nowrap px-2 py-1.5 active:cursor-grabbing ${
-                                                  dragVariantColId === colId ? 'bg-indigo-50' : ''
-                                                }`}
-                                              >
-                                                <span className="inline-flex items-center gap-1">
-                                                  <span className="text-slate-400" aria-hidden>
-                                                    ⋮
-                                                  </span>
-                                                  {VARIANT_COLUMN_LABEL[colId] || colId}
-                                                </span>
-                                              </th>
-                                            ))}
-                                          </tr>
-                                        </thead>
-                                        <tbody>
-                                          {expandedVariants.map((v) => {
-                                            const ov =
-                                              v.option_values && typeof v.option_values === 'object'
-                                                ? v.option_values
-                                                : {}
-                                            const cellMap = {
-                                              id: (
-                                                <td
-                                                  key="id"
-                                                  className="px-2 py-1.5 tabular-nums text-slate-500"
-                                                >
-                                                  {v.id}
-                                                </td>
-                                              ),
-                                              type: (
-                                                <td
-                                                  key="type"
-                                                  className="px-2 py-1.5 font-medium text-slate-900"
-                                                >
-                                                  {ov.Type || ov.type || v.label || '—'}
-                                                </td>
-                                              ),
-                                              pack: (
-                                                <td key="pack" className="px-2 py-1.5">
-                                                  {ov.Quantity || ov.quantity || '—'}
-                                                </td>
-                                              ),
-                                              price: (
-                                                <td key="price" className="px-2 py-1.5 whitespace-nowrap">
-                                                  {formatMoney(v.price)}
-                                                </td>
-                                              ),
-                                              compare: (
-                                                <td
-                                                  key="compare"
-                                                  className="px-2 py-1.5 whitespace-nowrap"
-                                                >
-                                                  {formatMoney(
-                                                    v.compareAtPrice ?? v.compare_at_price
-                                                  )}
-                                                </td>
-                                              ),
-                                              stock: (
-                                                <td key="stock" className="px-2 py-1.5 tabular-nums">
-                                                  {v.availableQuantity ?? 0}/{v.totalQuantity ?? 0}
-                                                </td>
-                                              ),
-                                              active: (
-                                                <td key="active" className="px-2 py-1.5">
-                                                  {v.isActive !== false ? 'Yes' : 'No'}
-                                                </td>
-                                              ),
-                                            }
-                                            return (
-                                              <tr key={v.id} className="border-t border-slate-100">
-                                                {variantColumnOrder.map((colId) => cellMap[colId])}
-                                              </tr>
-                                            )
-                                          })}
-                                        </tbody>
-                                      </table>
-                                    </div>
-                                  )}
-                                </div>
-                                <div className="min-w-[10rem]">
-                                  <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                    Photos
-                                  </p>
-                                  {expandedPhotos.length === 0 ? (
-                                    <p className="text-xs text-slate-500">No photos.</p>
-                                  ) : (
-                                    <div className="flex flex-wrap gap-2">
-                                      {expandedPhotos.map((p, idx) => {
-                                        const url = photoUrl(p)
-                                        if (!url) return null
-                                        return (
-                                          <a
-                                            key={p.id || url || idx}
-                                            href={url}
-                                            target="_blank"
-                                            rel="noreferrer"
-                                            className="block overflow-hidden rounded-md border border-slate-200 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                                          >
-                                            <img
-                                              src={url}
-                                              alt={p.alt || `Photo ${idx + 1}`}
-                                              className="h-16 w-16 object-cover"
-                                            />
-                                          </a>
-                                        )
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
+                                ) : null}
+                                {expandedVariants.length === 0 ? (
+                                  <p className="text-xs text-slate-500">No variants for this resource.</p>
+                                ) : (
+                                  <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                                    <table className="min-w-full text-left text-[11px] text-slate-700">
+                                      <thead className="bg-slate-100 text-[10px] font-semibold uppercase text-slate-600">
+                                        <tr>
+                                          <th className="px-2 py-1.5">Variant</th>
+                                          <th className="px-2 py-1.5">SKU</th>
+                                          <th className="px-2 py-1.5">Price</th>
+                                          <th className="px-2 py-1.5">Compare at</th>
+                                          <th className="px-2 py-1.5">Stock</th>
+                                          <th className="px-2 py-1.5">Visible</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {expandedVariants.map((v, idx) => {
+                                          const compare = v.compareAtPrice ?? v.compare_at_price
+                                          return (
+                                            <tr key={v.id || idx} className="border-t border-slate-100">
+                                              <td className="px-2 py-1.5 font-medium text-slate-900">
+                                                {catalogVariantLabel(v)}
+                                              </td>
+                                              <td className="px-2 py-1.5">{v.sku || '—'}</td>
+                                              <td className="px-2 py-1.5">{formatMoney(v.price)}</td>
+                                              <td className="px-2 py-1.5">
+                                                {compare ? formatMoney(compare) : '—'}
+                                              </td>
+                                              <td className="px-2 py-1.5">{catalogVariantStock(v)}</td>
+                                              <td className="px-2 py-1.5">
+                                                {v.isActive === false || v.is_active === false ? 'Hidden' : 'Visible'}
+                                              </td>
+                                            </tr>
+                                          )
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                                {expandedPhotos.length ? (
+                                  <div className="flex flex-wrap gap-2">
+                                    {expandedPhotos.map((p, idx) => {
+                                      const url = photoUrl(p)
+                                      if (!url) return null
+                                      return (
+                                        <a
+                                          key={p.id || url || idx}
+                                          href={url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="block overflow-hidden rounded-md border border-slate-200 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                                        >
+                                          <img
+                                            src={url}
+                                            alt={p.alt || `Photo ${idx + 1}`}
+                                            className="h-16 w-16 object-cover"
+                                          />
+                                        </a>
+                                      )
+                                    })}
+                                  </div>
+                                ) : null}
                               </div>
                             )}
                           </td>

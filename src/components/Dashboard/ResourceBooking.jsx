@@ -14,6 +14,7 @@ import {
   sendResourceInvoiceWhatsApp,
   getBillingPatient,
   getResourceInvoice,
+  listResourceInvoices,
   downloadCatalogResourcesBulkImportTemplate,
   importCatalogResourcesBulk,
   listCatalogResourcesDropdown,
@@ -55,6 +56,10 @@ function todayISO() {
 
 function monthValue(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
+function monthStartDate(ym) {
+  return ym ? `${ym}-01` : ''
 }
 
 function plainText(value) {
@@ -530,6 +535,16 @@ const tabBtn = (active) =>
 
 export default function ResourceBooking() {
   const [tab, setTab] = useState('daily')
+  const [monthEndCustom, setMonthEndCustom] = useState(false)
+  const [monthEndDetailed, setMonthEndDetailed] = useState(false)
+  const [customFrom, setCustomFrom] = useState(() => monthStartDate(monthValue()))
+  const [customTo, setCustomTo] = useState(() => todayISO())
+  const [customInvoices, setCustomInvoices] = useState([])
+  const [customInvoiceCount, setCustomInvoiceCount] = useState(0)
+  const [customInvoicePage, setCustomInvoicePage] = useState(1)
+  const [customInvoicesLoading, setCustomInvoicesLoading] = useState(false)
+  const [customInvoicesError, setCustomInvoicesError] = useState('')
+  const [customSelectedId, setCustomSelectedId] = useState(null)
   const [maps, setMaps] = useState([])
   const [mapsLoading, setMapsLoading] = useState(false)
   const [resources, setResources] = useState([])
@@ -899,7 +914,7 @@ export default function ResourceBooking() {
       )
       const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
       const workbook = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(workbook, sheet, 'Daily mappings')
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Daily Summary')
       XLSX.writeFile(workbook, `resource-mappings-${filterDate}.xlsx`)
     } catch (e) {
       setDailyExportError(e?.message || 'Unable to export Excel file.')
@@ -1094,9 +1109,72 @@ export default function ResourceBooking() {
     }
   }, [invoicePatient, invoiceMonth])
 
+  const loadCustomInvoices = useCallback(async () => {
+    if (!invoicePatient?.id || !customFrom || !customTo || customTo < customFrom) {
+      setCustomInvoices([])
+      setCustomInvoiceCount(0)
+      setCustomInvoicesError('')
+      return
+    }
+    setCustomInvoicesLoading(true)
+    setCustomInvoicesError('')
+    try {
+      const data = await listResourceInvoices({
+        page: customInvoicePage,
+        pageSize: 20,
+        patient: invoicePatient.id,
+        issueDateGte: customFrom,
+        issueDateLte: customTo,
+        ordering: '-issue_date',
+      })
+      setCustomInvoices(Array.isArray(data.results) ? data.results : [])
+      setCustomInvoiceCount(Number(data.count) || 0)
+    } catch (err) {
+      setCustomInvoices([])
+      setCustomInvoiceCount(0)
+      setCustomInvoicesError(
+        friendlyCareResourcesError(err, 'Could not load invoices for this date range.')
+      )
+    } finally {
+      setCustomInvoicesLoading(false)
+    }
+  }, [invoicePatient, customFrom, customTo, customInvoicePage])
+
+  const openCustomInvoice = useCallback(async (row) => {
+    const invoiceId = row?.id ?? row?.invoice_id ?? row?.invoice
+    if (invoiceId == null || invoiceId === '') return
+    setCustomSelectedId(invoiceId)
+    setInvoiceLoading(true)
+    try {
+      const data = await getResourceInvoice(invoiceId)
+      setInvoiceData(data)
+    } catch (err) {
+      setInvoiceData(null)
+      setBanner({
+        type: 'error',
+        text: friendlyCareResourcesError(err, 'Could not load this invoice.'),
+      })
+    } finally {
+      setInvoiceLoading(false)
+    }
+  }, [])
+
   useEffect(() => {
-    if (tab === 'invoice' && invoicePatient?.id) loadMonthEndInvoice()
-  }, [tab, invoicePatient, invoiceMonth, loadMonthEndInvoice])
+    if (tab !== 'invoice') return
+    if (monthEndCustom) {
+      setInvoiceData(null)
+      setCustomSelectedId(null)
+      setInvoiceLoading(false)
+      loadCustomInvoices()
+      return
+    }
+    if (invoicePatient?.id) loadMonthEndInvoice()
+  }, [tab, invoicePatient, invoiceMonth, monthEndCustom, loadMonthEndInvoice, loadCustomInvoices])
+
+  useEffect(() => {
+    setCustomInvoicePage(1)
+    setCustomSelectedId(null)
+  }, [invoicePatient, customFrom, customTo, monthEndCustom])
 
   const openMapModal = () => {
     setForm({ ...EMPTY_MAP, date: filterDate || todayISO(), resourceSource: 'custom' })
@@ -1818,7 +1896,7 @@ export default function ResourceBooking() {
       )
       const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
       const workbook = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(workbook, sheet, 'Month-end invoice')
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Month End Summary')
       const code = invoicePatient.code || invoicePatient.id
       XLSX.writeFile(workbook, `resource-invoice-${code}-${invoiceMonth}.xlsx`)
     } catch (e) {
@@ -1841,19 +1919,71 @@ export default function ResourceBooking() {
         <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>
       ) : null}
 
-      <div className="inline-flex w-fit flex-wrap gap-1" role="tablist" aria-label="Resource booking views">
-        <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => setTab('daily')}>
-          Daily mapping
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'invoice'}
-          className={tabBtn(tab === 'invoice')}
-          onClick={() => setTab('invoice')}
+      <div className="flex w-fit max-w-full flex-wrap items-center gap-2">
+        <div className="inline-flex flex-wrap gap-1" role="tablist" aria-label="Resource booking views">
+          <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => {
+              setTab('daily')
+              setMonthEndCustom(false)
+              setMonthEndDetailed(false)
+            }}>
+            Daily Summary
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'invoice'}
+            className={tabBtn(tab === 'invoice')}
+            onClick={() => {
+              if (tab !== 'invoice') {
+                setMonthEndCustom(false)
+                setMonthEndDetailed(true)
+              }
+              setTab('invoice')
+            }}
+          >
+            Month End Summary
+          </button>
+        </div>
+        <label
+          className={`inline-flex min-h-11 items-center gap-1.5 rounded-md px-1 text-xs font-semibold sm:min-h-0 ${
+            tab === 'invoice' ? 'cursor-pointer text-slate-700' : 'cursor-not-allowed text-slate-400'
+          }`}
         >
-          Month-end invoice
-        </button>
+          <input
+            type="checkbox"
+            checked={monthEndCustom}
+            disabled={tab !== 'invoice'}
+            onChange={(e) => {
+              const on = e.target.checked
+              setMonthEndCustom(on)
+              setMonthEndDetailed(!on)
+              if (on) {
+                setCustomFrom((prev) => prev || monthStartDate(invoiceMonth))
+                setCustomTo((prev) => prev || todayISO())
+              }
+            }}
+            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          Custom
+        </label>
+        <label
+          className={`inline-flex min-h-11 items-center gap-1.5 rounded-md px-1 text-xs font-semibold sm:min-h-0 ${
+            tab === 'invoice' ? 'cursor-pointer text-slate-700' : 'cursor-not-allowed text-slate-400'
+          }`}
+        >
+          <input
+            type="checkbox"
+            checked={monthEndDetailed}
+            disabled={tab !== 'invoice'}
+            onChange={(e) => {
+              const on = e.target.checked
+              setMonthEndDetailed(on)
+              setMonthEndCustom(!on)
+            }}
+            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          Detailed
+        </label>
       </div>
 
       {tab === 'daily' ? (
@@ -2151,18 +2281,49 @@ export default function ResourceBooking() {
       ) : (
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-end gap-3">
-            <div className="w-full max-w-[12rem]">
-              <label htmlFor="rb-inv-month" className={labelClass}>
-                Month
-              </label>
-              <input
-                id="rb-inv-month"
-                type="month"
-                value={invoiceMonth}
-                onChange={(e) => setInvoiceMonth(e.target.value)}
-                className={fieldClass}
-              />
-            </div>
+            {monthEndCustom ? (
+              <>
+                <div className="w-full max-w-[11rem]">
+                  <label htmlFor="rb-custom-from" className={labelClass}>
+                    From
+                  </label>
+                  <input
+                    id="rb-custom-from"
+                    type="date"
+                    value={customFrom}
+                    max={customTo || undefined}
+                    onChange={(e) => setCustomFrom(e.target.value)}
+                    className={fieldClass}
+                  />
+                </div>
+                <div className="w-full max-w-[11rem]">
+                  <label htmlFor="rb-custom-to" className={labelClass}>
+                    To
+                  </label>
+                  <input
+                    id="rb-custom-to"
+                    type="date"
+                    value={customTo}
+                    min={customFrom || undefined}
+                    onChange={(e) => setCustomTo(e.target.value)}
+                    className={fieldClass}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="w-full max-w-[12rem]">
+                <label htmlFor="rb-inv-month" className={labelClass}>
+                  Month
+                </label>
+                <input
+                  id="rb-inv-month"
+                  type="month"
+                  value={invoiceMonth}
+                  onChange={(e) => setInvoiceMonth(e.target.value)}
+                  className={fieldClass}
+                />
+              </div>
+            )}
             <div className="min-w-[14rem] flex-1">
               <SearchPick
                 label="Patient"
@@ -2183,8 +2344,13 @@ export default function ResourceBooking() {
             <button
               type="button"
               className={btnSecondary}
-              disabled={!invoicePatient || invoiceLoading}
-              onClick={loadMonthEndInvoice}
+              disabled={
+                !invoicePatient ||
+                invoiceLoading ||
+                customInvoicesLoading ||
+                (monthEndCustom && (!customFrom || !customTo || customTo < customFrom))
+              }
+              onClick={() => (monthEndCustom ? loadCustomInvoices() : loadMonthEndInvoice())}
             >
               {invoiceLoading ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               Refresh
@@ -2234,7 +2400,7 @@ export default function ResourceBooking() {
             <button
               type="button"
               className={btnSecondary}
-              disabled={!invoicePatient || !invoiceLines.length || issuing || voiding}
+              disabled={!invoicePatient || !invoiceLines.length || issuing || voiding || monthEndCustom}
               onClick={onIssueMonthEnd}
             >
               {issuing ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
@@ -2311,10 +2477,122 @@ export default function ResourceBooking() {
             </div>
           ) : null}
 
-          {!invoicePatient ? (
-            <EmptyState title="Select a patient…" description="Month-end invoice requires a patient first." />
+          {monthEndCustom ? (
+            !customFrom || !customTo ? (
+              <EmptyState title="Select a date range" description="Choose From and To dates for the custom summary." />
+            ) : customTo < customFrom ? (
+              <EmptyState title="Check the date range" description="To date must be on or after the From date." />
+            ) : !invoicePatient ? (
+              <EmptyState title="Select a patient…" description="Custom summary requires a patient and a date range." />
+            ) : customInvoicesLoading ? (
+              <LoadingState label="Loading invoices for this date range…" />
+            ) : customInvoicesError ? (
+              <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
+                <p>{customInvoicesError}</p>
+                <button
+                  type="button"
+                  className="mt-2 rounded-md border border-rose-300 bg-white px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  onClick={loadCustomInvoices}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : customInvoices.length === 0 ? (
+              <EmptyState
+                title="No invoices in this date range"
+                description={`No resource invoices for this patient from ${customFrom} to ${customTo}.`}
+              />
+            ) : (
+              <div className="flex min-w-0 flex-col gap-2">
+                <div className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                  <table className="w-full min-w-max border-collapse text-left text-[11px] text-slate-700">
+                    <thead className="bg-slate-100">
+                      <tr>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Invoice #</th>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Status</th>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Issue date</th>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Period</th>
+                        <th className="px-1.5 py-1.5 text-right font-semibold text-slate-800">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {customInvoices.map((row) => {
+                        const rowId = row.id ?? row.invoice_id ?? row.invoice
+                        const selected = customSelectedId != null && String(customSelectedId) === String(rowId)
+                        const periodStart = String(row.period_start || row.billing_period?.period_start || '').slice(0, 10)
+                        const periodEnd = String(row.period_end || row.billing_period?.period_end || '').slice(0, 10)
+                        return (
+                          <tr
+                            key={String(rowId)}
+                            className={`cursor-pointer border-t border-slate-100 hover:bg-slate-50/80 ${
+                              selected ? 'bg-indigo-50' : ''
+                            }`}
+                          >
+                            <td className="px-1.5 py-1.5">
+                              <button
+                                type="button"
+                                className="font-semibold text-indigo-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                                onClick={() => openCustomInvoice(row)}
+                              >
+                                {row.invoice_number || rowId || '—'}
+                              </button>
+                            </td>
+                            <td className="px-1.5 py-1.5">{row.status || '—'}</td>
+                            <td className="px-1.5 py-1.5">{String(row.issue_date || '').slice(0, 10) || '—'}</td>
+                            <td className="px-1.5 py-1.5">
+                              {periodStart || periodEnd ? `${periodStart || '—'} → ${periodEnd || '—'}` : '—'}
+                            </td>
+                            <td className="px-1.5 py-1.5 text-right tabular-nums">
+                              {moneyFixed(row.total_amount ?? row.total)}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                  <p>
+                    {customInvoiceCount} invoice{customInvoiceCount === 1 ? '' : 's'} · page {customInvoicePage}
+                  </p>
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      disabled={customInvoicePage <= 1 || customInvoicesLoading}
+                      onClick={() => setCustomInvoicePage((p) => Math.max(1, p - 1))}
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      disabled={customInvoicePage * 20 >= customInvoiceCount || customInvoicesLoading}
+                      onClick={() => setCustomInvoicePage((p) => p + 1)}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+                {!customSelectedId ? (
+                  <p className="text-[11px] text-slate-500">Select an invoice to see its lines.</p>
+                ) : null}
+              </div>
+            )
+          ) : null}
+
+          {monthEndCustom && customSelectedId ? (
+            invoiceLoading ? (
+              <LoadingState label="Loading invoice…" />
+            ) : invoiceLines.length === 0 ? (
+              <EmptyState title="No lines on this invoice" description="This invoice has no resource lines to show." />
+            ) : null
+          ) : null}
+
+          {monthEndCustom && !(customSelectedId && !invoiceLoading && invoiceLines.length > 0) ? null : !invoicePatient ? (
+            <EmptyState title="Select a patient…" description="Month End Summary requires a patient first." />
           ) : invoiceLoading ? (
-            <LoadingState label="Loading month-end invoice…" />
+            <LoadingState label="Loading Month End Summary…" />
           ) : invoiceLines.length === 0 ? (
             <EmptyState
               title={`No usage for this patient in ${invoiceMonth}.`}
@@ -2824,7 +3102,7 @@ export default function ResourceBooking() {
             <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
               <li>• Download the template first and keep its column headers</li>
               <li>• Resource / Variant IDs must be integer catalog PKs (not Wix UUIDs)</li>
-              <li>• Imported rows appear in Daily mapping after a successful upload</li>
+              <li>• Imported rows appear in Daily Summary after a successful upload</li>
             </ul>
           </div>
           <button

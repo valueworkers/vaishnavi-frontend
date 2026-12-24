@@ -106,6 +106,56 @@ function variantPrice(variant) {
   }
 }
 
+function decodeHtmlEntities(text) {
+  return String(text)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCharCode(parseInt(code, 16)))
+}
+
+function htmlToPlain(value) {
+  const raw = String(value || '')
+  if (!/<[a-z!/]/i.test(raw) && !/&(?:[a-z]+|#\d+|#x[0-9a-f]+);/i.test(raw)) return raw.trim()
+  return decodeHtmlEntities(
+    raw
+      .replace(/<\s*br\s*\/?>/gi, '\n')
+      .replace(/<\/\s*(p|div|h[1-6]|li|tr)\s*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
+function richTextToPlain(value) {
+  if (value == null || value === '') return ''
+  if (typeof value === 'string') return htmlToPlain(value)
+  if (typeof value !== 'object') return htmlToPlain(String(value))
+  const parts = []
+  const walk = (node) => {
+    if (node == null) return
+    if (typeof node === 'string') {
+      parts.push(node)
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach(walk)
+      return
+    }
+    const text = node.textData?.text || node.text
+    if (text) parts.push(String(text))
+    if (Array.isArray(node.nodes)) node.nodes.forEach(walk)
+  }
+  walk(value.nodes || value)
+  return decodeHtmlEntities(parts.join(' ')).replace(/\s+/g, ' ').trim()
+}
+
 function mapVariant(variant) {
   const choices = Array.isArray(variant?.choices)
     ? variant.choices.map((c) => ({
@@ -125,7 +175,14 @@ function mapVariant(variant) {
       variant?.stock?.quantity ??
       variant?.physicalProperties?.inventoryQuantity ??
       null,
-    raw: variant,
+    inStock:
+      typeof variant?.inventoryStatus?.inStock === 'boolean'
+        ? variant.inventoryStatus.inStock
+        : variant?.stock?.inStock === true
+          ? true
+          : null,
+    visible: variant?.visible !== false,
+    barcode: variant?.barcode || '',
   }
 }
 
@@ -241,7 +298,7 @@ export function mapProductSummary(product) {
     revision: product?.revision ?? null,
     name: product?.name || '',
     brand: product?.brand?.name || product?.brand || '',
-    description: product?.plainDescription || product?.description || '',
+    description: richTextToPlain(product?.plainDescription || product?.description || ''),
     visible: product?.visible !== false,
     price: min,
     priceMax: max && max !== min ? max : null,
@@ -251,6 +308,7 @@ export function mapProductSummary(product) {
     categories: categoryIds,
     categoryId: categoryIds[0] || null,
     variantsCount:
+      product?.variantSummary?.variantCount ??
       product?.variantSummary?.totalVariants ??
       product?.variantSummary?.variantsCount ??
       (Array.isArray(product?.variantsInfo?.variants) ? product.variantsInfo.variants.length : 0) ??
@@ -333,19 +391,230 @@ export async function queryProducts({ cursor, limit = 50, q = '', categoryId = '
     : products
 
   return {
-    products: filtered.map(mapProductSummary),
+    products: await attachListInventory(filtered.map(mapProductSummary)),
     nextCursor: data?.pagingMetadata?.cursors?.next || data?.nextCursor || null,
     hasNext: Boolean(data?.pagingMetadata?.hasNext || data?.pagingMetadata?.cursors?.next),
+  }
+}
+
+async function queryInventoryItems(productIds) {
+  const ids = [...new Set((productIds || []).filter(Boolean).map(String))]
+  if (!ids.length) return []
+  const items = []
+  let cursor = null
+  for (let page = 0; page < 5; page += 1) {
+    const data = await wixFetch('/stores/v3/inventory-items/query', {
+      method: 'POST',
+      body: {
+        query: {
+          filter: { productId: { $in: ids } },
+          cursorPaging: cursor ? { limit: 1000, cursor } : { limit: 1000 },
+        },
+      },
+    })
+    if (Array.isArray(data?.inventoryItems)) items.push(...data.inventoryItems)
+    cursor = data?.pagingMetadata?.cursors?.next || null
+    if (!cursor) break
+  }
+  return items
+}
+
+function stockNumber(value) {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.max(0, Math.round(n))
+}
+
+function inventoryInStock(item) {
+  if (item?.inStock === true) return true
+  return String(item?.availabilityStatus || '').toUpperCase().includes('IN_STOCK')
+}
+
+function stockFromInventory(items) {
+  if (!items.length) return null
+  const tracked = items.filter((item) => item?.trackQuantity === true || item?.quantity != null)
+  if (tracked.length) {
+    const sum = tracked.reduce((total, item) => total + (Number(item.quantity) || 0), 0)
+    return { stockQuantity: sum, inStock: sum > 0 || items.some(inventoryInStock) }
+  }
+  return { stockQuantity: null, inStock: items.some(inventoryInStock) }
+}
+
+function applyInventoryToDetail(detail, items) {
+  if (!items.length) return detail
+  const byVariant = new Map()
+  for (const item of items) {
+    const variantId = String(item?.variantId || '')
+    if (!variantId) continue
+    const prev = byVariant.get(variantId) || { quantity: 0, sawQty: false, inStock: false }
+    if (item.quantity != null && item.quantity !== '') {
+      prev.sawQty = true
+      prev.quantity += Number(item.quantity) || 0
+    }
+    if (inventoryInStock(item)) prev.inStock = true
+    byVariant.set(variantId, prev)
+  }
+  const variants = (detail.variants || []).map((variant) => {
+    const inv = byVariant.get(String(variant.id || ''))
+    if (!inv) return variant
+    return {
+      ...variant,
+      stockQuantity: inv.sawQty ? inv.quantity : variant.stockQuantity,
+      inStock: inv.sawQty ? inv.quantity > 0 : inv.inStock,
+    }
+  })
+  const stock = stockFromInventory(items)
+  return { ...detail, variants, ...(stock || {}) }
+}
+
+async function attachListInventory(products) {
+  try {
+    const items = await queryInventoryItems(products.map((product) => product.id))
+    const byProduct = new Map()
+    for (const item of items) {
+      const productId = String(item?.productId || '')
+      if (!productId) continue
+      if (!byProduct.has(productId)) byProduct.set(productId, [])
+      byProduct.get(productId).push(item)
+    }
+    return products.map((product) => {
+      const stock = stockFromInventory(byProduct.get(String(product.id)) || [])
+      return stock ? { ...product, ...stock } : product
+    })
+  } catch {
+    return products
+  }
+}
+
+function requestedVariantStock(input, product) {
+  const variants = Array.isArray(product?.variants) ? product.variants : []
+  const inputVariants = Array.isArray(input?.variants) ? input.variants : []
+  return variants
+    .map((variant, idx) => {
+      const match =
+        inputVariants.find((row) => row?.id && String(row.id) === String(variant.id)) ||
+        inputVariants.find(
+          (row) => variantChoiceKey(row) && variantChoiceKey(row) === variantChoiceKey(variant)
+        ) ||
+        inputVariants[idx]
+      const quantity = stockNumber(
+        match?.stockQuantity ?? (variants.length === 1 ? input?.stockQuantity : null)
+      )
+      return { variantId: variant.id, quantity }
+    })
+    .filter((row) => row.variantId && row.quantity != null)
+}
+
+function inventoryWriteFailed(data) {
+  return Number(data?.bulkActionMetadata?.totalFailures) > 0
+}
+
+async function applyProductStock(product, input) {
+  const wanted = requestedVariantStock(input, product)
+  if (!wanted.length) return
+
+  let items = await queryInventoryItems([product.id])
+  for (let attempt = 0; attempt < 3 && items.length < wanted.length; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    items = await queryInventoryItems([product.id])
+  }
+
+  const updates = []
+  const creates = []
+  for (const row of wanted) {
+    const item = items.find((entry) => String(entry?.variantId) === String(row.variantId))
+    if (item?.id && item.revision != null) {
+      updates.push({
+        inventoryItem: {
+          id: item.id,
+          revision: String(item.revision),
+          quantity: row.quantity,
+        },
+      })
+    } else {
+      creates.push({
+        productId: product.id,
+        variantId: row.variantId,
+        quantity: row.quantity,
+      })
+    }
+  }
+
+  if (updates.length) {
+    const updated = await wixFetch('/stores/v3/bulk/inventory-items/update', {
+      method: 'POST',
+      body: { inventoryItems: updates, returnEntity: false, reason: 'MANUAL' },
+    })
+    if (inventoryWriteFailed(updated)) {
+      const err = new Error('Product was saved, but stock could not be updated.')
+      err.status = 502
+      throw err
+    }
+  }
+
+  if (creates.length) {
+    const created = await wixFetch('/stores/v3/bulk/inventory-items/create', {
+      method: 'POST',
+      body: { inventoryItems: creates, returnEntity: false },
+    })
+    if (inventoryWriteFailed(created)) {
+      const err = new Error('Product was saved, but stock could not be updated.')
+      err.status = 502
+      throw err
+    }
   }
 }
 
 export async function getProduct(id) {
   const fields = PRODUCT_FIELDS.map((f) => `fields=${encodeURIComponent(f)}`).join('&')
   const data = await wixFetch(`/stores/v3/products/${encodeURIComponent(id)}?${fields}`)
-  return mapProductDetail(data?.product || data)
+  const detail = mapProductDetail(data?.product || data)
+  try {
+    return applyInventoryToDetail(detail, await queryInventoryItems([id]))
+  } catch {
+    return detail
+  }
 }
 
-function buildVariantPayload(variant, fallbackPrice) {
+function choiceLabel(choice) {
+  if (choice == null) return ''
+  if (typeof choice === 'string' || typeof choice === 'number') return String(choice)
+  return String(choice.name || choice.choiceName || choice.key || '')
+}
+
+function variantChoiceKey(variant) {
+  const choices = Array.isArray(variant?.choices) ? variant.choices : []
+  return choices
+    .map((c) => {
+      const optionName = c?.optionChoiceNames?.optionName || c?.optionName || c?.option || ''
+      const choiceName = c?.optionChoiceNames?.choiceName || c?.choiceName || c?.choice || ''
+      return `${optionName}=${choiceName}`
+    })
+    .sort()
+    .join('|')
+}
+
+function findExistingVariant(variant, existingVariants) {
+  if (!Array.isArray(existingVariants) || !existingVariants.length) return null
+  if (variant?.id) {
+    const byId = existingVariants.find((row) => String(row?.id) === String(variant.id))
+    if (byId) return byId
+  }
+  const key = variantChoiceKey(variant)
+  if (key) {
+    const byChoices = existingVariants.find((row) => variantChoiceKey(row) === key)
+    if (byChoices) return byChoices
+  }
+  if (!key && existingVariants.length === 1) return existingVariants[0]
+  return null
+}
+
+function optionRenderType(existingOption) {
+  return existingOption?.optionRenderType || 'TEXT_CHOICES'
+}
+
+function buildVariantPayload(variant, fallbackPrice, { existingVariant = null, renderTypeByOption = {}, productVisible = true, hasOptions = false } = {}) {
   const actual = moneyAmount(variant?.price) || moneyAmount(fallbackPrice) || '0.00'
   const compareAt = moneyAmount(variant?.compareAtPrice)
   const choiceEntries = Array.isArray(variant?.choices) ? variant.choices : []
@@ -356,14 +625,23 @@ function buildVariantPayload(variant, fallbackPrice) {
     },
     physicalProperties: {},
   }
+  const variantId = variant?.id || existingVariant?.id
+  if (variantId) payload.id = variantId
   if (variant?.sku) payload.sku = String(variant.sku)
+  if (!hasOptions) payload.visible = productVisible !== false
+  else if (variant?.visible != null) payload.visible = Boolean(variant.visible)
+  else if (existingVariant) payload.visible = existingVariant.visible !== false
   if (choiceEntries.length) {
-    payload.choices = choiceEntries.map((c) => ({
-      optionChoiceNames: {
-        optionName: String(c.optionName || c.option || ''),
-        choiceName: String(c.choiceName || c.choice || ''),
-      },
-    }))
+    payload.choices = choiceEntries.map((c) => {
+      const optionName = String(c.optionName || c.option || '')
+      return {
+        optionChoiceNames: {
+          optionName,
+          choiceName: String(c.choiceName || c.choice || ''),
+          renderType: renderTypeByOption[optionName] || 'TEXT_CHOICES',
+        },
+      }
+    })
   }
   return payload
 }
@@ -371,9 +649,18 @@ function buildVariantPayload(variant, fallbackPrice) {
 function buildProductBody(input, { forUpdate = false, existing = null } = {}) {
   const name = String(input?.name || existing?.name || '').trim()
   const price = moneyAmount(input?.price) || existing?.price || '0.00'
-  const description = input?.description != null ? String(input.description) : existing?.description || ''
+  const descriptionSource =
+    input?.plainDescription != null
+      ? input.plainDescription
+      : input?.description != null
+        ? input.description
+        : existing?.description || ''
+  const description = richTextToPlain(descriptionSource)
   const brand = input?.brand != null ? String(input.brand).trim() : existing?.brand || ''
   const visible = input?.visible != null ? Boolean(input.visible) : existing?.visible !== false
+  const raw = existing?.raw || null
+  const existingOptions = Array.isArray(raw?.options) ? raw.options : []
+  const existingVariants = Array.isArray(existing?.variants) ? existing.variants : []
 
   const optionsInput = Array.isArray(input?.options) ? input.options : existing?.options || []
   const variantsInput = Array.isArray(input?.variants) && input.variants.length
@@ -382,6 +669,13 @@ function buildProductBody(input, { forUpdate = false, existing = null } = {}) {
       ? existing.variants
       : [{ price, compareAtPrice: input?.compareAtPrice || existing?.compareAtPrice }]
 
+  const renderTypeByOption = {}
+  optionsInput.forEach((opt) => {
+    const nameKey = String(opt?.name || '').trim()
+    const prev = existingOptions.find((row) => String(row?.name || '') === nameKey)
+    if (nameKey) renderTypeByOption[nameKey] = optionRenderType(prev)
+  })
+
   const product = {
     name,
     productType: 'PHYSICAL',
@@ -389,23 +683,52 @@ function buildProductBody(input, { forUpdate = false, existing = null } = {}) {
     visible,
     plainDescription: description,
     variantsInfo: {
-      variants: variantsInput.map((v) => buildVariantPayload(v, price)),
+      variants: variantsInput.map((v) =>
+        buildVariantPayload(v, price, {
+          existingVariant: findExistingVariant(v, existingVariants),
+          renderTypeByOption,
+          productVisible: visible,
+          hasOptions: optionsInput.length > 0,
+        })
+      ),
     },
   }
 
-  if (brand) product.brand = { name: brand }
+  if (brand) {
+    const existingBrand = raw?.brand
+    if (existingBrand?.id && String(existingBrand.name || '').trim().toLowerCase() === brand.toLowerCase()) {
+      product.brand = { id: existingBrand.id }
+    } else {
+      product.brand = { name: brand }
+    }
+  }
 
   if (optionsInput.length) {
-    product.options = optionsInput.map((opt) => ({
-      name: String(opt.name || '').trim(),
-      optionRenderType: 'TEXT_CHOICES',
-      choicesSettings: {
-        choices: (opt.choices || []).map((c) => ({
-          name: String(c),
-          choiceType: 'CHOICE_TEXT',
-        })),
-      },
-    }))
+    product.options = optionsInput.map((opt) => {
+      const optName = String(opt.name || '').trim()
+      const prev = existingOptions.find((row) => String(row?.name || '') === optName)
+      return {
+        ...(prev?.id ? { id: prev.id } : {}),
+        name: optName,
+        optionRenderType: optionRenderType(prev),
+        choicesSettings: {
+          choices: (opt.choices || []).map((choice) => {
+            const name = choiceLabel(choice)
+            const prevChoice = (prev?.choicesSettings?.choices || []).find(
+              (row) => String(row?.name || row?.key || '') === name
+            )
+            return {
+              ...(prevChoice?.choiceId ? { choiceId: prevChoice.choiceId } : {}),
+              name,
+              choiceType: prevChoice?.choiceType || 'CHOICE_TEXT',
+              ...(Array.isArray(prevChoice?.linkedMedia) && prevChoice.linkedMedia.length
+                ? { linkedMedia: prevChoice.linkedMedia.map((item) => ({ id: item.id || item.image?.id })).filter((item) => item.id) }
+                : {}),
+            }
+          }),
+        },
+      }
+    })
   }
 
   if (forUpdate && existing?.revision != null) {
@@ -413,18 +736,88 @@ function buildProductBody(input, { forUpdate = false, existing = null } = {}) {
     product.id = existing.id
   }
 
-  if (input?.imageUrl || existing?.imageUrl) {
-    const url = String(input?.imageUrl || existing?.imageUrl)
-    if (url) {
-      product.media = {
-        itemsInfo: {
-          items: [{ url }],
-        },
-      }
+  const nextImage = input?.imageUrl != null ? String(input.imageUrl) : String(existing?.imageUrl || '')
+  const imageChanged = !forUpdate || nextImage !== String(existing?.imageUrl || '')
+  if (imageChanged && nextImage) {
+    product.media = {
+      itemsInfo: {
+        items: [{ url: nextImage }],
+      },
     }
   }
 
   return { product }
+}
+
+const STORES_APP_ID = '215238eb-22a5-4c36-9e7b-e7c08025e04e'
+const STORES_TREE = { appNamespace: '@wix/stores' }
+
+function categoryItem(productId) {
+  return { catalogItemId: productId, appId: STORES_APP_ID }
+}
+
+function categoryBulkFailed(data) {
+  const failures = Array.isArray(data?.results)
+    ? data.results.filter((row) => row?.itemMetadata?.success === false)
+    : []
+  if (!failures.length && !(Number(data?.bulkActionMetadata?.totalFailures) > 0)) return false
+  return failures.some((row) => {
+    const code = String(row?.itemMetadata?.error?.code || '')
+    return code !== 'ALREADY_EXISTS' && code !== 'ITEM_NOT_IN_CATEGORY'
+  }) || (!failures.length && Number(data?.bulkActionMetadata?.totalFailures) > 0)
+}
+
+async function addProductToCategory(productId, categoryId) {
+  const data = await wixFetch(`/categories/v1/bulk/categories/${encodeURIComponent(categoryId)}/add-items`, {
+    method: 'POST',
+    body: {
+      items: [categoryItem(productId)],
+      treeReference: STORES_TREE,
+    },
+  })
+  if (categoryBulkFailed(data)) {
+    const err = new Error('Product was saved, but the category could not be updated.')
+    err.status = 502
+    throw err
+  }
+}
+
+async function removeProductFromCategory(productId, categoryId) {
+  const data = await wixFetch(`/categories/v1/bulk/categories/${encodeURIComponent(categoryId)}/remove-items`, {
+    method: 'POST',
+    body: {
+      items: [categoryItem(productId)],
+      treeReference: STORES_TREE,
+    },
+  })
+  if (categoryBulkFailed(data)) {
+    const err = new Error('Product was saved, but the category could not be updated.')
+    err.status = 502
+    throw err
+  }
+}
+
+async function allProductsCategoryId() {
+  try {
+    const all = await wixFetch('/stores/v3/all-products-category')
+    return all?.categoryId || null
+  } catch {
+    return null
+  }
+}
+
+async function syncProductCategory(productId, nextCategoryId, previousIds = []) {
+  const nextId = String(nextCategoryId || '').trim()
+  if (!nextId) return
+  const allId = await allProductsCategoryId()
+  if (allId && nextId === String(allId)) return
+  await addProductToCategory(productId, nextId)
+  const removeIds = (previousIds || [])
+    .map(String)
+    .filter((id) => id && id !== nextId && id !== String(allId || ''))
+  for (const id of removeIds) {
+    await removeProductFromCategory(productId, id)
+  }
 }
 
 export async function createProduct(input) {
@@ -434,18 +827,24 @@ export async function createProduct(input) {
 
   if (input?.categoryId) {
     try {
-      await wixFetch('/categories/v1/bulk/categories/add-to-items', {
-        method: 'POST',
-        body: {
-          categoryIds: [input.categoryId],
-          itemIds: [{ catalogItemId: created.id, appId: 'Stores/Catalog' }],
-        },
-      })
-    } catch {
-      // Category attach is best-effort; product create still succeeds.
+      await syncProductCategory(created.id, input.categoryId)
+    } catch (err) {
+      if (err?.status === 502) throw err
+      const wrapped = new Error('Product was saved, but the category could not be updated.')
+      wrapped.status = 502
+      throw wrapped
     }
   }
 
+  const product = await getProduct(created.id)
+  try {
+    await applyProductStock(product, input)
+  } catch (err) {
+    if (err?.status === 502) throw err
+    const wrapped = new Error('Product was saved, but stock could not be updated.')
+    wrapped.status = 502
+    throw wrapped
+  }
   return getProduct(created.id)
 }
 
@@ -454,28 +853,32 @@ export async function updateProduct(id, input) {
   const body = buildProductBody(input, { forUpdate: true, existing })
   body.product.id = id
   body.product.revision = existing.revision
-  const data = await wixFetch(`/stores/v3/products/${encodeURIComponent(id)}`, {
+  await wixFetch(`/stores/v3/products/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     body,
   })
-  const updated = mapProductDetail(data?.product || data)
 
-  if (input?.categoryId && String(input.categoryId) !== String(existing.categoryId || '')) {
+  if (input?.categoryId) {
     try {
-      await wixFetch('/categories/v1/bulk/categories/add-to-items', {
-        method: 'POST',
-        body: {
-          categoryIds: [input.categoryId],
-          itemIds: [{ catalogItemId: id, appId: 'Stores/Catalog' }],
-        },
-      })
-      return getProduct(id)
-    } catch {
-      /* best-effort category attach */
+      await syncProductCategory(id, input.categoryId, existing.categoryIds || [])
+    } catch (err) {
+      if (err?.status === 502) throw err
+      const wrapped = new Error('Product was saved, but the category could not be updated.')
+      wrapped.status = 502
+      throw wrapped
     }
   }
 
-  return updated
+  const product = await getProduct(id)
+  try {
+    await applyProductStock(product, input)
+  } catch (err) {
+    if (err?.status === 502) throw err
+    const wrapped = new Error('Product was saved, but stock could not be updated.')
+    wrapped.status = 502
+    throw wrapped
+  }
+  return getProduct(id)
 }
 
 export async function deleteProduct(id) {
@@ -529,6 +932,47 @@ export async function listCategories() {
   return {
     categories,
     allProductsId,
+  }
+}
+
+export async function createCategory(input) {
+  const name = String(input?.name || '').trim()
+  if (!name) {
+    const err = new Error('Category name is required.')
+    err.status = 400
+    throw err
+  }
+  if (name.length > 80) {
+    const err = new Error('Category name must be 80 characters or fewer.')
+    err.status = 400
+    throw err
+  }
+
+  const category = { name, visible: true }
+  const parentId = String(input?.parentId || '').trim()
+  if (parentId) category.parentCategory = { id: parentId }
+
+  const data = await wixFetch('/categories/v1/categories', {
+    method: 'POST',
+    body: {
+      category,
+      treeReference: { appNamespace: '@wix/stores' },
+    },
+  })
+  const created = data?.category || data
+  const id = created?.id || created?._id
+  if (!id) {
+    const err = new Error('Category was created but no id was returned.')
+    err.status = 502
+    throw err
+  }
+  return {
+    id,
+    name: created?.name || name,
+    path: created?.name || name,
+    visible: created?.visible !== false,
+    parentId: created?.parentCategory?.id || parentId || null,
+    isAllProducts: false,
   }
 }
 
@@ -591,11 +1035,13 @@ export async function uploadMedia({ fileName, mimeType, data }) {
 }
 
 export async function updateInventory(id, inventoryItems) {
-  // Best-effort inventory retry stub — Catalog V3 inventory APIs vary by site setup.
-  return {
-    ok: true,
-    productId: id,
-    inventoryItems: Array.isArray(inventoryItems) ? inventoryItems : [],
-    message: 'Inventory update accepted (configure Wix inventory scopes if stock does not change).',
-  }
+  const product = await getProduct(id)
+  const rows = Array.isArray(inventoryItems) ? inventoryItems : []
+  await applyProductStock(product, {
+    variants: rows.map((row) => ({
+      id: row?.variantId || row?.id,
+      stockQuantity: row?.quantity ?? row?.stockQuantity,
+    })),
+  })
+  return { ok: true, productId: id }
 }
