@@ -91,6 +91,45 @@ function catalogVariantStock(variant) {
   return '—'
 }
 
+// shortcut: low stock is 5 or fewer until the catalog has its own threshold.
+function catalogVariantStockLine(variant) {
+  const raw = variant?.availableQuantity ?? variant?.available_quantity ?? variant?.totalQuantity ?? variant?.total_quantity
+  const qty = raw != null && raw !== '' ? Number(raw) : null
+  if (qty == null || !Number.isFinite(qty)) return '—'
+  const status = qty <= 0 ? 'Out of stock' : qty <= 5 ? 'Low stock' : 'In stock'
+  return `${qty} - ${status}`
+}
+
+function catalogAverageBuyingPrice(variant) {
+  return (
+    variant?.averageBuyingPrice ??
+    variant?.average_buying_price ??
+    variant?.buying_price ??
+    variant?.cost ??
+    ''
+  )
+}
+
+const CATALOG_VARIANT_COLUMNS = [
+  { id: 'variant', label: 'Variant' },
+  { id: 'stock', label: 'Stock' },
+  { id: 'price', label: 'Price' },
+  { id: 'compareAt', label: 'Compare at' },
+  { id: 'avgBuy', label: 'Average buying price' },
+  { id: 'visible', label: 'Visible' },
+]
+const CATALOG_VARIANT_COLUMN_IDS = CATALOG_VARIANT_COLUMNS.map((c) => c.id)
+const CATALOG_VARIANT_COLUMN_LABEL = Object.fromEntries(CATALOG_VARIANT_COLUMNS.map((c) => [c.id, c.label]))
+
+function reorderCatalogVariantColumns(order, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return order
+  const next = order.filter((id) => id !== fromId)
+  const toIdx = next.indexOf(toId)
+  if (toIdx < 0) return order
+  next.splice(toIdx, 0, fromId)
+  return next
+}
+
 let variantKeySeq = 0
 const nextVariantKey = () => `v-${Date.now()}-${++variantKeySeq}`
 
@@ -306,7 +345,41 @@ function cellText(row, colId) {
   }
 }
 
-export default function CatalogResourcesPage({ headerActions = null }) {
+const CATALOG_VARIANT_EXPORT_COLUMNS = [
+  { label: 'Variant', value: (v) => (v ? catalogVariantLabel(v) : '—') },
+  { label: 'SKU', value: (v) => v?.sku || '—' },
+  { label: 'Variant price', value: (v) => (v ? formatMoney(v.price) : '—') },
+  {
+    label: 'Compare at',
+    value: (v) => {
+      const compare = v?.compareAtPrice ?? v?.compare_at_price
+      return compare ? formatMoney(compare) : '—'
+    },
+  },
+  { label: 'Variant stock', value: (v) => (v ? catalogVariantStock(v) : '—') },
+  {
+    label: 'Visible',
+    value: (v) => (!v ? '—' : v.isActive === false || v.is_active === false ? 'Hidden' : 'Visible'),
+  },
+]
+
+async function loadCatalogExportLines(rows) {
+  const lines = []
+  for (const row of rows) {
+    const detail = await getCatalogResource(row.id)
+    const merged = { ...row, ...(detail || {}) }
+    const variants = Array.isArray(detail?.variants) && detail.variants.length
+      ? detail.variants
+      : Array.isArray(row.variants)
+        ? row.variants
+        : []
+    if (!variants.length) lines.push({ row: merged, variant: null })
+    else variants.forEach((variant) => lines.push({ row: merged, variant }))
+  }
+  return lines
+}
+
+export default function CatalogResourcesPage({ headerActions = null, reloadToken = 0 }) {
   const searchId = useId()
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
@@ -327,6 +400,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
   const [showColumnChooser, setShowColumnChooser] = useState(false)
   const [dragColId, setDragColId] = useState(null)
   const [exportError, setExportError] = useState('')
+  const [exporting, setExporting] = useState(false)
   const chooserRef = useRef(null)
 
   const [expandedId, setExpandedId] = useState(null)
@@ -334,6 +408,8 @@ export default function CatalogResourcesPage({ headerActions = null }) {
   const [expandedPhotos, setExpandedPhotos] = useState([])
   const [expandedDescription, setExpandedDescription] = useState('')
   const [expandLoading, setExpandLoading] = useState(false)
+  const [variantColumnOrder, setVariantColumnOrder] = useState(CATALOG_VARIANT_COLUMN_IDS)
+  const [variantDragColId, setVariantDragColId] = useState(null)
 
   const [modalOpen, setModalOpen] = useState(false)
   const [editingId, setEditingId] = useState(null)
@@ -413,7 +489,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
 
   useEffect(() => {
     load(1)
-  }, [load])
+  }, [load, reloadToken])
 
   useEffect(() => {
     if (!banner) return undefined
@@ -472,7 +548,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
     return `${start}–${end} of ${count}`
   }, [page, count])
 
-  const exportPdf = useCallback(() => {
+  const exportPdf = useCallback(async () => {
     if (!exportColumnIds.length) {
       setExportError('Keep at least one data column visible before exporting.')
       return
@@ -487,18 +563,23 @@ export default function CatalogResourcesPage({ headerActions = null }) {
       setExportError('Unable to open print window. Please allow popups.')
       return
     }
-    const headers = exportColumnIds
-      .map((id) => `<th>${escapeHtml(COLUMN_LABEL[id] || id)}</th>`)
-      .join('')
-    const body = rows
-      .map((row) => {
-        const cells = exportColumnIds
-          .map((id) => `<td>${escapeHtml(cellText(row, id))}</td>`)
-          .join('')
-        return `<tr>${cells}</tr>`
-      })
-      .join('')
-    printWindow.document.write(`
+    setExporting(true)
+    try {
+      const lines = await loadCatalogExportLines(rows)
+      const headers = [
+        ...exportColumnIds.map((id) => `<th>${escapeHtml(COLUMN_LABEL[id] || id)}</th>`),
+        ...CATALOG_VARIANT_EXPORT_COLUMNS.map((col) => `<th>${escapeHtml(col.label)}</th>`),
+      ].join('')
+      const body = lines
+        .map(({ row, variant }) => {
+          const cells = [
+            ...exportColumnIds.map((id) => `<td>${escapeHtml(cellText(row, id))}</td>`),
+            ...CATALOG_VARIANT_EXPORT_COLUMNS.map((col) => `<td>${escapeHtml(col.value(variant))}</td>`),
+          ].join('')
+          return `<tr>${cells}</tr>`
+        })
+        .join('')
+      printWindow.document.write(`
       <html>
         <head>
           <title>Catalog resources</title>
@@ -513,7 +594,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
         </head>
         <body>
           <h2>CARE catalog resources</h2>
-          <p>Page ${page} · ${escapeHtml(rangeLabel)} · ${exportColumnIds.length} column(s)</p>
+          <p>Page ${page} · ${escapeHtml(rangeLabel)} · ${lines.length} row(s) with variants · ${exportColumnIds.length + CATALOG_VARIANT_EXPORT_COLUMNS.length} column(s)</p>
           <table>
             <thead><tr>${headers}</tr></thead>
             <tbody>${body}</tbody>
@@ -521,12 +602,18 @@ export default function CatalogResourcesPage({ headerActions = null }) {
         </body>
       </html>
     `)
-    printWindow.document.close()
-    printWindow.focus()
-    printWindow.print()
+      printWindow.document.close()
+      printWindow.focus()
+      printWindow.print()
+    } catch {
+      printWindow.close()
+      setExportError('Could not load resource variants for export.')
+    } finally {
+      setExporting(false)
+    }
   }, [exportColumnIds, rows, page, rangeLabel])
 
-  const exportExcel = useCallback(() => {
+  const exportExcel = useCallback(async () => {
     if (!exportColumnIds.length) {
       setExportError('Keep at least one data column visible before exporting.')
       return
@@ -536,20 +623,31 @@ export default function CatalogResourcesPage({ headerActions = null }) {
       return
     }
     setExportError('')
+    setExporting(true)
     try {
-      const headerRow = exportColumnIds.map((id) => COLUMN_LABEL[id] || id)
-      const dataRows = rows.map((row) =>
-        exportColumnIds.map((id) => {
+      const lines = await loadCatalogExportLines(rows)
+      const headerRow = [
+        ...exportColumnIds.map((id) => COLUMN_LABEL[id] || id),
+        ...CATALOG_VARIANT_EXPORT_COLUMNS.map((col) => col.label),
+      ]
+      const dataRows = lines.map(({ row, variant }) => [
+        ...exportColumnIds.map((id) => {
           const text = cellText(row, id)
           return text === '—' ? '' : text
-        })
-      )
+        }),
+        ...CATALOG_VARIANT_EXPORT_COLUMNS.map((col) => {
+          const text = col.value(variant)
+          return text === '—' ? '' : text
+        }),
+      ])
       const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
       const workbook = XLSX.utils.book_new()
       XLSX.utils.book_append_sheet(workbook, sheet, 'Catalog resources')
       XLSX.writeFile(workbook, `catalog-resources-p${page}.xlsx`)
-    } catch (e) {
-      setExportError(e?.message || 'Unable to export Excel file.')
+    } catch {
+      setExportError('Could not load resource variants for export.')
+    } finally {
+      setExporting(false)
     }
   }, [exportColumnIds, rows, page])
 
@@ -1035,18 +1133,18 @@ export default function CatalogResourcesPage({ headerActions = null }) {
         <button
           type="button"
           onClick={exportPdf}
-          disabled={loading || rows.length === 0}
+          disabled={loading || exporting || rows.length === 0}
           className="rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Export PDF
+          {exporting ? 'Preparing…' : 'Export PDF'}
         </button>
         <button
           type="button"
           onClick={exportExcel}
-          disabled={loading || rows.length === 0}
+          disabled={loading || exporting || rows.length === 0}
           className="rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Export Excel
+          {exporting ? 'Preparing…' : 'Export Excel'}
         </button>
         <button type="button" onClick={openCreate} className={btnPrimary}>
           <FiPlus className="h-3.5 w-3.5" aria-hidden />
@@ -1231,6 +1329,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                       {open ? (
                         <tr className="border-t border-slate-50 bg-slate-50/70">
                           <td colSpan={visibleColumns.length} className="px-3 py-3">
+                            <div className="w-0 min-w-full">
                             {expandLoading ? (
                               <p className="inline-flex items-center gap-2 text-xs text-slate-500">
                                 <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -1246,35 +1345,71 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                                 {expandedVariants.length === 0 ? (
                                   <p className="text-xs text-slate-500">No variants for this resource.</p>
                                 ) : (
-                                  <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                                    <table className="min-w-full text-left text-[11px] text-slate-700">
-                                      <thead className="bg-slate-100 text-[10px] font-semibold uppercase text-slate-600">
+                                  <div className="inline-block max-w-full overflow-x-auto rounded-lg border border-slate-200 bg-white align-top">
+                                    <table className="w-max text-left text-[11px] text-slate-700">
+                                      <thead className="bg-slate-100 text-[11px] font-semibold uppercase text-slate-600">
                                         <tr>
-                                          <th className="px-2 py-1.5">Variant</th>
-                                          <th className="px-2 py-1.5">SKU</th>
-                                          <th className="px-2 py-1.5">Price</th>
-                                          <th className="px-2 py-1.5">Compare at</th>
-                                          <th className="px-2 py-1.5">Stock</th>
-                                          <th className="px-2 py-1.5">Visible</th>
+                                          {variantColumnOrder.map((colId) => (
+                                            <th
+                                              key={colId}
+                                              scope="col"
+                                              draggable
+                                              onDragStart={(e) => {
+                                                setVariantDragColId(colId)
+                                                e.dataTransfer.effectAllowed = 'move'
+                                              }}
+                                              onDragEnd={() => setVariantDragColId(null)}
+                                              onDragOver={(e) => {
+                                                if (!variantDragColId || variantDragColId === colId) return
+                                                e.preventDefault()
+                                                e.dataTransfer.dropEffect = 'move'
+                                              }}
+                                              onDrop={(e) => {
+                                                e.preventDefault()
+                                                setVariantColumnOrder((prev) =>
+                                                  reorderCatalogVariantColumns(prev, variantDragColId, colId),
+                                                )
+                                                setVariantDragColId(null)
+                                              }}
+                                              className={`w-px cursor-grab whitespace-nowrap px-2 py-1.5 active:cursor-grabbing ${
+                                                variantDragColId === colId ? 'bg-indigo-50' : ''
+                                              }`}
+                                            >
+                                              <span className="inline-flex items-center gap-1">
+                                                <span className="text-slate-400" aria-hidden>
+                                                  ⋮
+                                                </span>
+                                                {CATALOG_VARIANT_COLUMN_LABEL[colId] || colId}
+                                              </span>
+                                            </th>
+                                          ))}
                                         </tr>
                                       </thead>
                                       <tbody>
                                         {expandedVariants.map((v, idx) => {
                                           const compare = v.compareAtPrice ?? v.compare_at_price
+                                          const avgBuy = catalogAverageBuyingPrice(v)
+                                          const cell = {
+                                            variant: catalogVariantLabel(v),
+                                            stock: catalogVariantStockLine(v),
+                                            price: formatMoney(v.price),
+                                            compareAt: compare ? formatMoney(compare) : '—',
+                                            avgBuy: avgBuy !== '' && avgBuy != null ? formatMoney(avgBuy) : '—',
+                                            visible:
+                                              v.isActive === false || v.is_active === false ? 'Hidden' : 'Visible',
+                                          }
                                           return (
                                             <tr key={v.id || idx} className="border-t border-slate-100">
-                                              <td className="px-2 py-1.5 font-medium text-slate-900">
-                                                {catalogVariantLabel(v)}
-                                              </td>
-                                              <td className="px-2 py-1.5">{v.sku || '—'}</td>
-                                              <td className="px-2 py-1.5">{formatMoney(v.price)}</td>
-                                              <td className="px-2 py-1.5">
-                                                {compare ? formatMoney(compare) : '—'}
-                                              </td>
-                                              <td className="px-2 py-1.5">{catalogVariantStock(v)}</td>
-                                              <td className="px-2 py-1.5">
-                                                {v.isActive === false || v.is_active === false ? 'Hidden' : 'Visible'}
-                                              </td>
+                                              {variantColumnOrder.map((colId) => (
+                                                <td
+                                                  key={colId}
+                                                  className={`w-px whitespace-nowrap px-2 py-1.5 ${
+                                                    colId === 'variant' ? 'font-medium text-slate-900' : ''
+                                                  }`}
+                                                >
+                                                  {cell[colId] || '—'}
+                                                </td>
+                                              ))}
                                             </tr>
                                           )
                                         })}
@@ -1307,6 +1442,7 @@ export default function CatalogResourcesPage({ headerActions = null }) {
                                 ) : null}
                               </div>
                             )}
+                            </div>
                           </td>
                         </tr>
                       ) : null}

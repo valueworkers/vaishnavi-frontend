@@ -6,6 +6,7 @@ import { hasOwnerPrivileges, getUserType, isOpsRole, USER_TYPES } from '../../ut
 const VenuesDashboard = lazy(() => import('./VenuesDashboard'));
 const ServiceDashboard = lazy(() => import('./ServiceDashboard'));
 const ResourcesDashboard = lazy(() => import('./ResourcesDashboard'));
+const InventoryManagementPage = lazy(() => import('./InventoryManagementPage'));
 const StaffDashboard = lazy(() => import('./StaffDashboard'));
 const StaffForHire = lazy(() => import('./StaffForHire'));
 const BookingDashboard = lazy(() => import('./BookingDashboard'));
@@ -33,7 +34,7 @@ const N8nTemplates = lazy(() => import('./N8nTemplates'));
 const sidebarItems = [
   { key: 'venues', label: <><span className="font-semibold">Venues</span></>, component: VenuesDashboard },
   { key: 'services', label: <><span className="font-semibold">Services</span></>, component: ServiceDashboard },
-  { key: 'resources', label: <><span className="font-semibold">Resources</span></>, component: ResourcesDashboard },
+  { key: 'resources', label: <><span className="font-semibold">Resources</span></>, component: null, hasDropdown: true },
   // EMR: in base nav for staff/manager/owner/master-admin (see filteredSidebarItems).
   { key: 'emr', label: <><span className="font-semibold">Document Manager</span></>, component: EMR },
   { key: 'analytics', label: <><span className="font-semibold">Analytics</span></>, component: null, hasDropdown: true },
@@ -70,6 +71,8 @@ const MainDashboard = () => {
   const [selectedCustomerType, setSelectedCustomerType] = useState(null); // 'customer-master' | 'booking' | 'customer-payment' | 'invoices' | 'lobby' | null
   const [analyticsDropdown, setAnalyticsDropdown] = useState(false);
   const [selectedAnalyticsType, setSelectedAnalyticsType] = useState(null); // 'attendance-master' | 'payment-master' | 'unmapped-payments' | 'kpi' | 'wallet' | 'reminders' | 'notifications' | null
+  const [resourcesDropdown, setResourcesDropdown] = useState(false);
+  const [selectedResourcesType, setSelectedResourcesType] = useState(null); // 'resources' | 'inventory-management' | null
 
   useEffect(() => {
     const checkAuthStatus = () => {
@@ -112,13 +115,16 @@ const MainDashboard = () => {
       if (analyticsDropdown && !event.target.closest('.analytics-dropdown-container')) {
         setAnalyticsDropdown(false);
       }
+      if (resourcesDropdown && !event.target.closest('.resources-dropdown-container')) {
+        setResourcesDropdown(false);
+      }
     };
     
-    if (manageStaffDropdown || manageCustomerDropdown || analyticsDropdown) {
+    if (manageStaffDropdown || manageCustomerDropdown || analyticsDropdown || resourcesDropdown) {
       document.addEventListener('mousedown', handleClickOutside);
       return () => document.removeEventListener('mousedown', handleClickOutside);
     }
-  }, [manageStaffDropdown, manageCustomerDropdown, analyticsDropdown]);
+  }, [manageStaffDropdown, manageCustomerDropdown, analyticsDropdown, resourcesDropdown]);
 
   // Filter sidebar items based on user type (§5.2)
   const filteredSidebarItems = useMemo(() => {
@@ -203,8 +209,13 @@ const MainDashboard = () => {
       navigate(`/dashboard?section=attendance-master`, { replace: true });
     } else if (sectionParam === 'erm') {
       setSelected('emr');
+    } else if (sectionParam === 'resources' || sectionParam === 'inventory-management') {
+      setSelected('resources');
+      setResourcesDropdown(true);
+      setSelectedResourcesType(sectionParam);
     } else if (sectionParam && allSidebarItems.some(item => item.key === sectionParam)) {
       setSelected(sectionParam);
+      setResourcesDropdown(false);
     }
   }, [searchParams]);
 
@@ -235,6 +246,14 @@ const MainDashboard = () => {
         // Keep dropdown open if a sub-option is already selected
         setManageStaffDropdown(true);
       }
+    }
+    if (selected !== 'resources') {
+      setSelectedResourcesType(null);
+    } else if (selectedResourcesType === null) {
+      const nextResourcesType = sectionParamInUrl === 'inventory-management' ? 'inventory-management' : 'resources';
+      setSelectedResourcesType(nextResourcesType);
+      setResourcesDropdown(true);
+      navigate(`/dashboard?section=${nextResourcesType}`, { replace: true });
     }
     // Reset selectedCustomerType if not on manage-customer
     if (selected !== 'manage-customer') {
@@ -281,7 +300,7 @@ const MainDashboard = () => {
         navigate(`/dashboard?section=attendance-master`, { replace: true });
       }
     }
-  }, [filteredSidebarItems, navigate, searchParams, selected, selectedAnalyticsType, selectedCustomerType, selectedStaffType]);
+  }, [filteredSidebarItems, navigate, searchParams, selected, selectedAnalyticsType, selectedCustomerType, selectedResourcesType, selectedStaffType]);
 
   // Determine which component to render
   const SelectedComponent = useMemo(() => {
@@ -298,6 +317,9 @@ const MainDashboard = () => {
       } else {
         return StaffDashboard;
       }
+    }
+    if (selected === 'resources') {
+      return selectedResourcesType === 'inventory-management' ? InventoryManagementPage : ResourcesDashboard;
     }
     if (selected === 'manage-customer') {
       const customerType = selectedCustomerType || 'booking';
@@ -323,7 +345,7 @@ const MainDashboard = () => {
       return Analytics;
     }
     return filteredSidebarItems.find(item => item.key === selected)?.component || (() => null);
-  }, [selected, selectedStaffType, selectedCustomerType, selectedAnalyticsType, filteredSidebarItems]);
+  }, [selected, selectedStaffType, selectedCustomerType, selectedAnalyticsType, selectedResourcesType, filteredSidebarItems]);
 
   return (
     <div>
@@ -343,6 +365,7 @@ const MainDashboard = () => {
                   const isManageStaff = item.key === 'manage-staff';
                   const isManageCustomer = item.key === 'manage-customer';
                   const isAnalytics = item.key === 'analytics';
+                  const isResources = item.key === 'resources';
                   // For dropdowns, only highlight if a sub-option is selected
                   const isSelected = isManageStaff 
                     ? (selected === item.key && selectedStaffType !== null)
@@ -350,20 +373,24 @@ const MainDashboard = () => {
                     ? (selected === item.key && selectedCustomerType !== null)
                     : isAnalytics
                     ? (selected === item.key && selectedAnalyticsType !== null)
+                    : isResources
+                    ? (selected === item.key && selectedResourcesType !== null)
                     : selected === item.key;
                   const isDropdownOpen = isManageStaff 
                     ? manageStaffDropdown 
                     : isManageCustomer
                     ? manageCustomerDropdown
                     : isAnalytics 
-                    ? analyticsDropdown 
+                    ? analyticsDropdown
+                    : isResources
+                    ? resourcesDropdown
                     : false;
                   
                   // Employee Master replaces former Staff + Manager tabs
                   return (
                     <div 
                       key={item.key} 
-                      className={`relative ${isManageStaff ? 'manage-staff-dropdown-container' : ''}${isManageCustomer ? 'manage-customer-dropdown-container' : ''}${isAnalytics ? 'analytics-dropdown-container' : ''}`}
+                      className={`relative ${isManageStaff ? 'manage-staff-dropdown-container' : ''}${isManageCustomer ? 'manage-customer-dropdown-container' : ''}${isAnalytics ? 'analytics-dropdown-container' : ''}${isResources ? 'resources-dropdown-container' : ''}`}
                     >
                       <button
                         onClick={() => {
@@ -371,23 +398,35 @@ const MainDashboard = () => {
                             setManageStaffDropdown(!manageStaffDropdown);
                             setAnalyticsDropdown(false);
                             setManageCustomerDropdown(false);
+                            setResourcesDropdown(false);
                           } else if (isManageCustomer) {
                             setManageCustomerDropdown(!manageCustomerDropdown);
                             setManageStaffDropdown(false);
                             setAnalyticsDropdown(false);
+                            setResourcesDropdown(false);
                           } else if (isAnalytics) {
                             setAnalyticsDropdown(!analyticsDropdown);
                             setManageStaffDropdown(false);
                             setManageCustomerDropdown(false);
+                            setResourcesDropdown(false);
                             setSelected('analytics');
                             if (selectedAnalyticsType === null) {
                               setSelectedAnalyticsType('attendance-master');
                               navigate(`/dashboard?section=attendance-master`, { replace: true });
                             }
+                          } else if (isResources) {
+                            setResourcesDropdown(true);
+                            setManageStaffDropdown(false);
+                            setManageCustomerDropdown(false);
+                            setAnalyticsDropdown(false);
+                            setSelected('resources');
+                            setSelectedResourcesType('resources');
+                            navigate(`/dashboard?section=resources`, { replace: true });
                           } else {
                             setManageStaffDropdown(false);
                             setManageCustomerDropdown(false);
                             setAnalyticsDropdown(false);
+                            setResourcesDropdown(false);
                             setSelected(item.key);
                             setSelectedStaffType(null);
                             setSelectedCustomerType(null);
@@ -403,7 +442,7 @@ const MainDashboard = () => {
                         }
                       >
                         <span>{item.label}</span>
-                        {(isManageStaff || isManageCustomer || isAnalytics) && (
+                        {(isManageStaff || isManageCustomer || isAnalytics || isResources) && (
                           <svg
                             className={`w-4 h-4 transition-transform ${isDropdownOpen ? 'rotate-180' : ''}`}
                             fill="none"
@@ -500,6 +539,26 @@ const MainDashboard = () => {
                             }
                           >
                             Staff for hire
+                          </button>
+                        </div>
+                      )}
+                      {isResources && isDropdownOpen && (
+                        <div className="ml-4 mt-1 mb-1 space-y-1">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelected('resources');
+                              setSelectedResourcesType('inventory-management');
+                              navigate(`/dashboard?section=inventory-management`, { replace: true });
+                            }}
+                            className={
+                              'w-full text-left px-3 py-0.5 rounded-lg text-xs focus:outline-none transition-all ' +
+                              (selectedResourcesType === 'inventory-management'
+                                ? 'font-semibold bg-indigo-50 text-indigo-700 border-l-2 border-indigo-400'
+                                : 'font-normal text-gray-600 hover:bg-gray-50')
+                            }
+                          >
+                            Inventory Management
                           </button>
                         </div>
                       )}

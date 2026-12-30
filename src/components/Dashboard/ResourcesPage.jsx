@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import * as XLSX from 'xlsx'
 import {
   FiChevronDown,
@@ -11,6 +12,7 @@ import {
   FiRefreshCw,
   FiSearch,
   FiTrash2,
+  FiUpload,
   FiX,
 } from 'react-icons/fi'
 import {
@@ -30,6 +32,8 @@ import ConfirmDialog from '../wix-ui/ConfirmDialog'
 import Modal from '../wix-ui/Modal'
 import { EmptyState, ErrorState } from '../wix-ui/PageState'
 import CatalogResourcesPage from './CatalogResourcesPage'
+import ResourceExcelImportModal from './ResourceExcelImportModal'
+import WixCatalogSyncModal from './WixCatalogSyncModal'
 
 const EMPTY_FORM = {
   name: '',
@@ -267,6 +271,27 @@ function wixExportText(product, colId, categories, allProductsId) {
   return '—'
 }
 
+const WIX_VARIANT_EXPORT_COLUMNS = [
+  { label: 'Variant', value: (v) => (v ? variantLabel(v) : '—') },
+  { label: 'SKU', value: (v) => v?.sku || '—' },
+  { label: 'Variant price', value: (v) => (v ? formatMoney(v.price) : '—') },
+  { label: 'Compare at', value: (v) => (v?.compareAtPrice ? formatMoney(v.compareAtPrice) : '—') },
+  { label: 'Variant stock', value: (v) => (v ? variantStockText(v) : '—') },
+  { label: 'Visible', value: (v) => (!v ? '—' : v.visible === false ? 'Hidden' : 'Visible') },
+]
+
+async function loadWixExportLines(products) {
+  const lines = []
+  for (const product of products) {
+    const detail = await getProduct(product.id)
+    const merged = { ...product, ...(detail || {}) }
+    const variants = Array.isArray(detail?.variants) ? detail.variants : []
+    if (!variants.length) lines.push({ product: merged, variant: null })
+    else variants.forEach((variant) => lines.push({ product: merged, variant }))
+  }
+  return lines
+}
+
 function categoryLabel(product, categories, allProductsId) {
   const preferred = preferredCategory(product, categories, allProductsId)
   if (preferred) return preferred.path || preferred.name
@@ -377,8 +402,54 @@ function variantStockText(v) {
   return '—'
 }
 
+// shortcut: low stock is 5 or fewer until the catalog has its own threshold.
+const LOW_STOCK_AT = 5
+
+function variantStockLine(v) {
+  const qty = v?.stockQuantity != null && v.stockQuantity !== '' ? Number(v.stockQuantity) : null
+  if (qty != null && Number.isFinite(qty)) {
+    const status = qty <= 0 ? 'Out of stock' : qty <= LOW_STOCK_AT ? 'Low stock' : 'In stock'
+    return `${qty} - ${status}`
+  }
+  if (v?.inStock === false) return 'Out of stock'
+  if (v?.inStock === true) return 'In stock'
+  return '—'
+}
+
+const VARIANT_COLUMNS = [
+  { id: 'variant', label: 'Variant' },
+  { id: 'stock', label: 'Stock' },
+  { id: 'price', label: 'Price' },
+  { id: 'compareAt', label: 'Compare at' },
+  { id: 'avgBuy', label: 'Average buying price' },
+  { id: 'visible', label: 'Visible' },
+]
+const VARIANT_COLUMN_IDS = VARIANT_COLUMNS.map((c) => c.id)
+const VARIANT_COLUMN_LABEL = Object.fromEntries(VARIANT_COLUMNS.map((c) => [c.id, c.label]))
+
+function reorderVariantColumns(order, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return order
+  const next = order.filter((id) => id !== fromId)
+  const toIdx = next.indexOf(toId)
+  if (toIdx < 0) return order
+  next.splice(toIdx, 0, fromId)
+  return next
+}
+
+function variantCell(v, colId) {
+  if (colId === 'variant') return variantLabel(v)
+  if (colId === 'stock') return variantStockLine(v)
+  if (colId === 'price') return formatMoney(v.price)
+  if (colId === 'compareAt') return v.compareAtPrice ? formatMoney(v.compareAtPrice) : '—'
+  if (colId === 'avgBuy') return v.averageBuyingPrice ? formatMoney(v.averageBuyingPrice) : '—'
+  if (colId === 'visible') return v.visible === false ? 'Hidden' : 'Visible'
+  return '—'
+}
+
 function WixVariantDetails({ detail }) {
   const variants = Array.isArray(detail?.variants) ? detail.variants : []
+  const [columnOrder, setColumnOrder] = useState(VARIANT_COLUMN_IDS)
+  const [dragColId, setDragColId] = useState(null)
   return (
     <div className="space-y-2">
       {plainDescription(detail?.description) ? (
@@ -386,25 +457,53 @@ function WixVariantDetails({ detail }) {
       ) : null}
       <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
         <table className="min-w-full text-left text-[11px] text-slate-700">
-          <thead className="bg-slate-100 text-[10px] font-semibold uppercase text-slate-600">
+          <thead className="bg-slate-100 text-[11px] font-semibold uppercase text-slate-600">
             <tr>
-              <th className="px-2 py-1.5">Variant</th>
-              <th className="px-2 py-1.5">SKU</th>
-              <th className="px-2 py-1.5">Price</th>
-              <th className="px-2 py-1.5">Compare at</th>
-              <th className="px-2 py-1.5">Stock</th>
-              <th className="px-2 py-1.5">Visible</th>
+              {columnOrder.map((colId) => (
+                <th
+                  key={colId}
+                  scope="col"
+                  draggable
+                  onDragStart={(e) => {
+                    setDragColId(colId)
+                    e.dataTransfer.effectAllowed = 'move'
+                  }}
+                  onDragEnd={() => setDragColId(null)}
+                  onDragOver={(e) => {
+                    if (!dragColId || dragColId === colId) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    setColumnOrder((prev) => reorderVariantColumns(prev, dragColId, colId))
+                    setDragColId(null)
+                  }}
+                  className={`cursor-grab whitespace-nowrap px-2 py-1.5 active:cursor-grabbing ${
+                    dragColId === colId ? 'bg-indigo-50' : ''
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span className="text-slate-400" aria-hidden>
+                      ⋮
+                    </span>
+                    {VARIANT_COLUMN_LABEL[colId] || colId}
+                  </span>
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {variants.map((v, idx) => (
               <tr key={v.id || idx} className="border-t border-slate-100">
-                <td className="px-2 py-1.5 font-medium text-slate-900">{variantLabel(v)}</td>
-                <td className="px-2 py-1.5">{v.sku || '—'}</td>
-                <td className="px-2 py-1.5">{formatMoney(v.price)}</td>
-                <td className="px-2 py-1.5">{v.compareAtPrice ? formatMoney(v.compareAtPrice) : '—'}</td>
-                <td className="px-2 py-1.5">{variantStockText(v)}</td>
-                <td className="px-2 py-1.5">{v.visible === false ? 'Hidden' : 'Visible'}</td>
+                {columnOrder.map((colId) => (
+                  <td
+                    key={colId}
+                    className={`px-2 py-1.5 ${colId === 'variant' ? 'font-medium text-slate-900' : ''}`}
+                  >
+                    {variantCell(v, colId)}
+                  </td>
+                ))}
               </tr>
             ))}
           </tbody>
@@ -414,11 +513,14 @@ function WixVariantDetails({ detail }) {
   )
 }
 
-export default function ResourcesPage() {
+export default function ResourcesPage({ toolbarHost = null }) {
   const searchId = useId()
   const categoryFilterId = useId()
 
   const [catalogSource, setCatalogSource] = useState('wix')
+  const [importOpen, setImportOpen] = useState(false)
+  const [catalogReload, setCatalogReload] = useState(0)
+  const [wixSyncOpen, setWixSyncOpen] = useState(false)
   const [products, setProducts] = useState([])
   const [categories, setCategories] = useState([])
   const [allProductsId, setAllProductsId] = useState(null)
@@ -460,6 +562,7 @@ export default function ResourcesPage() {
   const firstFieldRef = useRef(null)
   const fileInputRef = useRef(null)
   const [exportError, setExportError] = useState('')
+  const [exporting, setExporting] = useState(false)
 
   const visibleColumns = useMemo(
     () =>
@@ -474,7 +577,7 @@ export default function ResourcesPage() {
     [visibleColumns]
   )
 
-  const exportPdf = useCallback(() => {
+  const exportPdf = useCallback(async () => {
     if (!exportColumnIds.length) {
       setExportError('Keep at least one data column visible before exporting.')
       return
@@ -489,18 +592,23 @@ export default function ResourcesPage() {
       setExportError('Unable to open print window. Please allow popups.')
       return
     }
-    const headers = exportColumnIds
-      .map((id) => `<th>${escapeHtml(WIX_COLUMN_LABEL[id] || id)}</th>`)
-      .join('')
-    const body = products
-      .map((product) => {
-        const cells = exportColumnIds
-          .map((id) => `<td>${escapeHtml(wixExportText(product, id, categories, allProductsId))}</td>`)
-          .join('')
-        return `<tr>${cells}</tr>`
-      })
-      .join('')
-    printWindow.document.write(`
+    setExporting(true)
+    try {
+      const lines = await loadWixExportLines(products)
+      const headers = [
+        ...exportColumnIds.map((id) => `<th>${escapeHtml(WIX_COLUMN_LABEL[id] || id)}</th>`),
+        ...WIX_VARIANT_EXPORT_COLUMNS.map((col) => `<th>${escapeHtml(col.label)}</th>`),
+      ].join('')
+      const body = lines
+        .map(({ product, variant }) => {
+          const cells = [
+            ...exportColumnIds.map((id) => `<td>${escapeHtml(wixExportText(product, id, categories, allProductsId))}</td>`),
+            ...WIX_VARIANT_EXPORT_COLUMNS.map((col) => `<td>${escapeHtml(col.value(variant))}</td>`),
+          ].join('')
+          return `<tr>${cells}</tr>`
+        })
+        .join('')
+      printWindow.document.write(`
       <html>
         <head>
           <title>Wix resources</title>
@@ -515,7 +623,7 @@ export default function ResourcesPage() {
         </head>
         <body>
           <h2>Wix resources</h2>
-          <p>${products.length} product(s) · ${exportColumnIds.length} column(s)</p>
+          <p>${products.length} product(s) · ${lines.length} row(s) with variants · ${exportColumnIds.length + WIX_VARIANT_EXPORT_COLUMNS.length} column(s)</p>
           <table>
             <thead><tr>${headers}</tr></thead>
             <tbody>${body}</tbody>
@@ -523,12 +631,18 @@ export default function ResourcesPage() {
         </body>
       </html>
     `)
-    printWindow.document.close()
-    printWindow.focus()
-    printWindow.print()
+      printWindow.document.close()
+      printWindow.focus()
+      printWindow.print()
+    } catch {
+      printWindow.close()
+      setExportError('Could not load product variants for export.')
+    } finally {
+      setExporting(false)
+    }
   }, [exportColumnIds, products, categories, allProductsId])
 
-  const exportExcel = useCallback(() => {
+  const exportExcel = useCallback(async () => {
     if (!exportColumnIds.length) {
       setExportError('Keep at least one data column visible before exporting.')
       return
@@ -538,20 +652,31 @@ export default function ResourcesPage() {
       return
     }
     setExportError('')
+    setExporting(true)
     try {
-      const headerRow = exportColumnIds.map((id) => WIX_COLUMN_LABEL[id] || id)
-      const dataRows = products.map((product) =>
-        exportColumnIds.map((id) => {
+      const lines = await loadWixExportLines(products)
+      const headerRow = [
+        ...exportColumnIds.map((id) => WIX_COLUMN_LABEL[id] || id),
+        ...WIX_VARIANT_EXPORT_COLUMNS.map((col) => col.label),
+      ]
+      const dataRows = lines.map(({ product, variant }) => [
+        ...exportColumnIds.map((id) => {
           const text = wixExportText(product, id, categories, allProductsId)
           return text === '—' ? '' : text
-        })
-      )
+        }),
+        ...WIX_VARIANT_EXPORT_COLUMNS.map((col) => {
+          const text = col.value(variant)
+          return text === '—' ? '' : text
+        }),
+      ])
       const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
       const workbook = XLSX.utils.book_new()
       XLSX.utils.book_append_sheet(workbook, sheet, 'Wix resources')
       XLSX.writeFile(workbook, 'wix-resources.xlsx')
     } catch {
-      setExportError('Unable to export Excel file.')
+      setExportError('Could not load product variants for export.')
+    } finally {
+      setExporting(false)
     }
   }, [exportColumnIds, products, categories, allProductsId])
 
@@ -887,6 +1012,8 @@ export default function ResourcesPage() {
         ? form.variants
         : [
             {
+              id: form.variants[0]?.id,
+              sku: form.variants[0]?.sku || undefined,
               price: form.price || '0.00',
               compareAtPrice: form.compareAtPrice || undefined,
               stockQuantity: form.stockQuantity !== '' ? Number(form.stockQuantity) : undefined,
@@ -1094,60 +1221,78 @@ export default function ResourcesPage() {
     )
   }
 
+  const catalogToolbar = (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      <div
+        role="tablist"
+        aria-label="Catalog source"
+        className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1"
+      >
+        {CATALOG_SOURCES.map((src) => {
+          const active = catalogSource === src.key
+          return (
+            <button
+              key={src.key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setCatalogSource(src.key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                active
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {src.label}
+            </button>
+          )
+        })}
+      </div>
+      <button
+        type="button"
+        onClick={() => setImportOpen(true)}
+        className={btnSecondary}
+      >
+        <FiUpload className="h-3.5 w-3.5" aria-hidden />
+        Import Excel
+      </button>
+      {catalogSource === 'custom' ? (
+        <button type="button" onClick={() => setWixSyncOpen(true)} className={btnSecondary}>
+          <FiRefreshCw className="h-3.5 w-3.5" aria-hidden />
+          Sync from Wix
+        </button>
+      ) : null}
+      {isWix ? (
+        <>
+          <button
+            type="button"
+            onClick={() => loadProducts()}
+            disabled={loading}
+            className={btnSecondary}
+            aria-label="Refresh products"
+          >
+            <FiRefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden />
+            Refresh
+          </button>
+          <button type="button" onClick={openCreate} className={btnPrimary}>
+            <FiPlus className="h-3.5 w-3.5" aria-hidden />
+            Add product
+          </button>
+        </>
+      ) : null}
+    </div>
+  )
+
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      {toolbarHost ? createPortal(catalogToolbar, toolbarHost) : catalogToolbar}
       <PageHeader
         eyebrow={sourceMeta.eyebrow}
         title="Resources"
         description={sourceMeta.description}
-        actions={
-          <>
-            <div
-              role="tablist"
-              aria-label="Catalog source"
-              className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1"
-            >
-              {CATALOG_SOURCES.map((src) => {
-                const active = catalogSource === src.key
-                return (
-                  <button
-                    key={src.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setCatalogSource(src.key)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                      active
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {src.label}
-                  </button>
-                )
-              })}
-            </div>
-            {isWix ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => loadProducts()}
-                  disabled={loading}
-                  className={btnSecondary}
-                  aria-label="Refresh products"
-                >
-                  <FiRefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden />
-                  Refresh
-                </button>
-                <button type="button" onClick={openCreate} className={btnPrimary}>
-                  <FiPlus className="h-3.5 w-3.5" aria-hidden />
-                  Add product
-                </button>
-              </>
-            ) : null}
-          </>
-        }
       />
+
+      {banner ? <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner> : null}
 
       {catalogSource === 'zoho' ? (
         <EmptyState
@@ -1157,7 +1302,7 @@ export default function ResourcesPage() {
         />
       ) : null}
 
-      {catalogSource === 'custom' ? <CatalogResourcesPage /> : null}
+      {catalogSource === 'custom' ? <CatalogResourcesPage reloadToken={catalogReload} /> : null}
 
       {isWix ? (
       <>
@@ -1247,22 +1392,20 @@ export default function ResourcesPage() {
         <button
           type="button"
           onClick={exportPdf}
-          disabled={loading || products.length === 0}
+          disabled={loading || exporting || products.length === 0}
           className="rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Export PDF
+          {exporting ? 'Preparing…' : 'Export PDF'}
         </button>
         <button
           type="button"
           onClick={exportExcel}
-          disabled={loading || products.length === 0}
+          disabled={loading || exporting || products.length === 0}
           className="rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Export Excel
+          {exporting ? 'Preparing…' : 'Export Excel'}
         </button>
       </form>
-
-      {banner && <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>}
 
       {exportError ? (
         <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
@@ -1926,6 +2069,25 @@ export default function ResourcesPage() {
         message="Remove this variant from the product?"
         confirmLabel="Remove"
       />
+      <ResourceExcelImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        labelledBy="resources-import-excel-title"
+        onImported={async (summary) => {
+          setBanner({ type: 'success', text: summary })
+          setCatalogReload((n) => n + 1)
+        }}
+      />
+      {wixSyncOpen ? (
+        <WixCatalogSyncModal
+          onClose={() => setWixSyncOpen(false)}
+          onChanged={() => setCatalogReload((n) => n + 1)}
+          onDone={(summary) => {
+            setWixSyncOpen(false)
+            setBanner({ type: 'success', text: summary })
+          }}
+        />
+      ) : null}
     </div>
   )
 }

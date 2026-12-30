@@ -805,7 +805,7 @@ export async function listResourceInvoices({
   issueDateGte,
   issueDateLte,
   search,
-  ordering = '-issue_date',
+  ordering,
 } = {}) {
   const { data } = await axios.get(`${base()}/api/billing/resource-invoices/`, {
     headers: authHeaders(),

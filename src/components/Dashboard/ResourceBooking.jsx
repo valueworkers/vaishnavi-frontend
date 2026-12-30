@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import axios from 'axios'
 import * as XLSX from 'xlsx'
 import { FiLoader, FiPlus, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
@@ -30,6 +31,7 @@ import {
 } from '../../utils/resourceInvoicePrint'
 import { buildMonthEndInvoicePdfFile } from '../../utils/resourceWhatsAppPdf'
 import { btnGhost, btnPrimary, btnSecondary, fieldClass, labelClass } from '../../utils/ui'
+import { CGST_SGST_RATE_OPTIONS, IGST_RATE_OPTIONS } from '../../utils/gst'
 import PageHeader from '../wix-ui/PageHeader'
 import StatusBanner from '../wix-ui/StatusBanner'
 import ConfirmDialog from '../wix-ui/ConfirmDialog'
@@ -153,42 +155,6 @@ const MAP_SOURCES = [
   { key: 'zoho', label: 'Zoho' },
   { key: 'custom', label: 'Custom API' },
 ]
-
-/** Half-rates for CGST+SGST (and matching IGST totals). */
-const GST_HALF_RATES = [0, 0.05, 0.125, 0.5, 0.75, 1.5, 2.5, 3, 3.75, 6, 9, 14, 20]
-
-const formatGstHalf = (n) => {
-  const num = Number(n) || 0
-  if (num === 0) return '0'
-  if (Number.isInteger(num)) return String(num)
-  return num.toFixed(3)
-}
-
-const formatGstTotal = (n) => {
-  const num = Number(n) || 0
-  if (num === 0) return '0'
-  if (Number.isInteger(num)) return String(num)
-  return num.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
-}
-
-const CGST_SGST_RATE_OPTIONS = GST_HALF_RATES.map((half) => {
-  const total = half * 2
-  return {
-    value: String(half),
-    label: `${formatGstHalf(half)} + ${formatGstHalf(half)} (${formatGstTotal(total)}%)`,
-    half,
-    total,
-  }
-})
-
-const IGST_RATE_OPTIONS = GST_HALF_RATES.map((half) => {
-  const total = half * 2
-  return {
-    value: String(total),
-    label: Number.isInteger(total) || total === 0 ? `${formatGstTotal(total)}%` : `${Number(total).toFixed(3)}%`,
-    total,
-  }
-})
 
 const EMPTY_MAP = {
   date: todayISO(),
@@ -529,11 +495,14 @@ function variantChoiceLabel(v) {
 }
 
 const tabBtn = (active) =>
-  `rounded-md px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+  `inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
     active ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
   }`
 
-export default function ResourceBooking() {
+const toolbarAction =
+  'inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[11px] font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50'
+
+export default function ResourceBooking({ toolbarHost = null }) {
   const [tab, setTab] = useState('daily')
   const [monthEndCustom, setMonthEndCustom] = useState(false)
   const [monthEndDetailed, setMonthEndDetailed] = useState(false)
@@ -565,8 +534,8 @@ export default function ResourceBooking() {
   const [dragDailyColId, setDragDailyColId] = useState(null)
   const [dailyExportError, setDailyExportError] = useState('')
   const [selectedDailyId, setSelectedDailyId] = useState(null)
-  const [dailyShareInfo, setDailyShareInfo] = useState('')
   const [whatsAppOpen, setWhatsAppOpen] = useState(false)
+  const [whatsAppSuccess, setWhatsAppSuccess] = useState('')
   const [whatsAppPhone, setWhatsAppPhone] = useState('')
   const [whatsAppInvoiceId, setWhatsAppInvoiceId] = useState(null)
   const [whatsAppError, setWhatsAppError] = useState('')
@@ -674,7 +643,6 @@ export default function ResourceBooking() {
       setSelectedDailyId(null)
       selectedDailyIdRef.current = null
       setWhatsAppFile(null)
-      setDailyShareInfo('')
     } catch (err) {
       setMaps([])
       setSelectedDailyId(null)
@@ -834,6 +802,11 @@ export default function ResourceBooking() {
       }),
     [maps]
   )
+
+  const selectedDailyRow =
+    selectedDailyId == null
+      ? null
+      : dailyRows.find((row) => String(row.id) === String(selectedDailyId)) || null
 
   const exportDailyPdf = useCallback(() => {
     if (!dailyExportColumnIds.length) {
@@ -1125,7 +1098,6 @@ export default function ResourceBooking() {
         patient: invoicePatient.id,
         issueDateGte: customFrom,
         issueDateLte: customTo,
-        ordering: '-issue_date',
       })
       setCustomInvoices(Array.isArray(data.results) ? data.results : [])
       setCustomInvoiceCount(Number(data.count) || 0)
@@ -1569,7 +1541,6 @@ export default function ResourceBooking() {
     }
     if (source === 'daily') {
       setDailyExportError('')
-      setDailyShareInfo('')
     }
     setWhatsAppSource(source)
     setWhatsAppInvoiceId(invoiceId)
@@ -1582,7 +1553,6 @@ export default function ResourceBooking() {
 
   const openDailyWhatsApp = async () => {
     if (selectedDailyId == null) {
-      setDailyShareInfo('')
       setDailyExportError('Select one mapping row, then share on WhatsApp.')
       return
     }
@@ -1783,8 +1753,12 @@ export default function ResourceBooking() {
       const invoiceLabel = result?.invoice_number ? ` ${result.invoice_number}` : ''
       const message = `Invoice${invoiceLabel} sent on WhatsApp to ${sentTo}.`
       setWhatsAppOpen(false)
-      if (whatsAppSource === 'daily') setDailyShareInfo(message)
-      else setBanner({ type: 'success', text: message })
+      setWhatsAppSuccess(message)
+      if (whatsAppSource === 'daily') {
+        selectedDailyIdRef.current = null
+        setSelectedDailyId(null)
+        setWhatsAppFile(null)
+      }
     } catch (err) {
       setWhatsAppError(friendlyCareResourcesError(err, 'Could not send the invoice on WhatsApp.'))
     } finally {
@@ -1907,20 +1881,10 @@ export default function ResourceBooking() {
   if (loading) return <LoadingState label="Loading resource booking…" />
   if (error) return <ErrorState message={error} onRetry={load} />
 
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <PageHeader
-        eyebrow="Billing · Patient resources"
-        title="Resource Booking"
-        description="Map Wix, Zoho, or Custom API resources to patients · month-end via resource invoices"
-      />
-
-      {banner ? (
-        <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>
-      ) : null}
-
-      <div className="flex w-fit max-w-full flex-wrap items-center gap-2">
-        <div className="inline-flex flex-wrap gap-1" role="tablist" aria-label="Resource booking views">
+  const bookingToolbar = (
+      <div className="flex w-full min-w-0 flex-col gap-1.5 @min-[54rem]:flex-row @min-[54rem]:flex-nowrap @min-[54rem]:items-center @min-[54rem]:gap-1">
+        <div className="flex min-w-0 flex-nowrap items-center gap-1">
+        <div className="inline-flex shrink-0 flex-nowrap gap-1" role="tablist" aria-label="Resource booking views">
           <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => {
               setTab('daily')
               setMonthEndCustom(false)
@@ -1945,7 +1909,7 @@ export default function ResourceBooking() {
           </button>
         </div>
         <label
-          className={`inline-flex min-h-11 items-center gap-1.5 rounded-md px-1 text-xs font-semibold sm:min-h-0 ${
+          className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-0.5 text-xs font-semibold ${
             tab === 'invoice' ? 'cursor-pointer text-slate-700' : 'cursor-not-allowed text-slate-400'
           }`}
         >
@@ -1967,7 +1931,7 @@ export default function ResourceBooking() {
           Custom
         </label>
         <label
-          className={`inline-flex min-h-11 items-center gap-1.5 rounded-md px-1 text-xs font-semibold sm:min-h-0 ${
+          className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-0.5 text-xs font-semibold ${
             tab === 'invoice' ? 'cursor-pointer text-slate-700' : 'cursor-not-allowed text-slate-400'
           }`}
         >
@@ -1984,88 +1948,15 @@ export default function ResourceBooking() {
           />
           Detailed
         </label>
-      </div>
-
-      {tab === 'daily' ? (
-        <div className="flex min-w-0 flex-col gap-3">
-          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white p-2">
-            <div className="w-full max-w-[11rem]">
-              <label htmlFor="rb-date" className={labelClass}>
-                Date
-              </label>
-              <input
-                id="rb-date"
-                type="date"
-                value={filterDate}
-                onChange={(e) => {
-                  setFilterDate(e.target.value)
-                  setDailyExportError('')
-                  setSelectedDailyId(null)
-                  selectedDailyIdRef.current = null
-                  setWhatsAppFile(null)
-                  setDailyShareInfo('')
-                }}
-                className={fieldClass}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={openMapModal}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-            >
-              <FiPlus className="h-4 w-4" aria-hidden />
-              Map resource
-            </button>
-            <div className="relative" ref={dailyChooserRef}>
-              <button
-                type="button"
-                onClick={() => setShowDailyColumnChooser((prev) => !prev)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                aria-expanded={showDailyColumnChooser}
-                aria-haspopup="dialog"
-              >
-                Column Chooser
-              </button>
-              {showDailyColumnChooser ? (
-                <div
-                  className="absolute left-0 top-full z-50 mt-1 max-h-72 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
-                  role="dialog"
-                  aria-label="Column chooser"
-                >
-                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    Columns
-                  </p>
-                  <div className="space-y-0.5">
-                    {dailyColumnOrder
-                      .filter((id) => id !== 'actions' && id !== 'select')
-                      .map((colId) => (
-                        <label
-                          key={colId}
-                          className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-slate-700 hover:bg-slate-50"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={dailyColumnVisibility[colId] !== false}
-                            onChange={() =>
-                              setDailyColumnVisibility((prev) => ({
-                                ...prev,
-                                [colId]: !(prev[colId] !== false),
-                              }))
-                            }
-                          />
-                          <span>{DAILY_COLUMN_LABEL[colId] || colId}</span>
-                        </label>
-                      ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        </div>
+        <div className="flex shrink-0 flex-nowrap items-center justify-end gap-1 @min-[54rem]:ml-auto">
+          {tab === 'daily' ? (
+            <>
               <button
                 type="button"
                 onClick={openDailyWhatsApp}
                 disabled={mapsLoading || dailyRows.length === 0 || selectedDailyId == null || whatsAppSending}
-                className="inline-flex items-center gap-1 rounded-md border border-emerald-600 bg-emerald-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                className={`${toolbarAction} border border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`}
                 aria-label="Share selected mapping on WhatsApp"
               >
                 {whatsAppSending && whatsAppSource === 'daily' ? (
@@ -2078,7 +1969,7 @@ export default function ResourceBooking() {
               <button
                 type="button"
                 onClick={openImportModal}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                className={`${toolbarAction} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50`}
               >
                 <FiUpload className="h-3.5 w-3.5" aria-hidden />
                 Import Excel
@@ -2087,32 +1978,177 @@ export default function ResourceBooking() {
                 type="button"
                 onClick={exportDailyPdf}
                 disabled={mapsLoading || dailyRows.length === 0}
-                className="rounded-md border border-indigo-600 bg-indigo-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                className={`${toolbarAction} border border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700`}
+                aria-label="Export PDF"
               >
-                Export PDF
+                PDF
               </button>
               <button
                 type="button"
                 onClick={exportDailyExcel}
                 disabled={mapsLoading || dailyRows.length === 0}
-                className="rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                className={`${toolbarAction} border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800`}
+                aria-label="Export Excel"
               >
-                Export Excel
+                Excel
               </button>
-            </div>
-          </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={openInvoiceWhatsApp}
+                disabled={
+                  !invoicePatient ||
+                  !invoiceLines.length ||
+                  issuing ||
+                  voiding ||
+                  whatsAppSending ||
+                  preparingInvoiceWhatsApp
+                }
+                className={`${toolbarAction} border border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`}
+                aria-label="Send month-end invoice on WhatsApp"
+                title={
+                  invoiceRecordId == null || invoiceRecordId === ''
+                    ? 'Issue the month-end invoice first, then send it on WhatsApp.'
+                    : invoiceAlreadyVoided
+                      ? 'This invoice is voided and cannot be sent on WhatsApp.'
+                      : 'Send the cumulative month-end invoice on WhatsApp'
+                }
+              >
+                {(whatsAppSending && whatsAppSource === 'invoice') || preparingInvoiceWhatsApp ? (
+                  <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                )}
+                WhatsApp
+              </button>
+              <button
+                type="button"
+                className={`${toolbarAction} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50`}
+                disabled={!invoicePatient || !invoiceLines.length}
+                onClick={openPdfEditor}
+              >
+                PDF
+              </button>
+              <button
+                type="button"
+                className={`${toolbarAction} border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800`}
+                disabled={!invoicePatient || !invoiceLines.length}
+                onClick={exportInvoiceExcel}
+              >
+                Excel
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+  )
 
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      {toolbarHost ? createPortal(bookingToolbar, toolbarHost) : bookingToolbar}
+      {tab === 'daily' ? (
+        <div className="flex flex-col gap-3 @min-[40rem]:flex-row @min-[40rem]:items-end @min-[40rem]:justify-between @min-[40rem]:gap-4">
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold uppercase tracking-wide text-teal-700">Billing · Patient resources</p>
+            <h2 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">Resource Booking</h2>
+            <p className="mt-1.5 max-w-md text-sm leading-relaxed text-slate-500">
+              Map Wix, Zoho, or Custom API resources to patients · month-end via resource invoices
+            </p>
+          </div>
+            <div className="flex shrink-0 flex-wrap items-end justify-end gap-2">
+              <div className="w-[11rem]">
+                <label htmlFor="rb-date" className={labelClass}>
+                  Date
+                </label>
+                <input
+                  id="rb-date"
+                  type="date"
+                  value={filterDate}
+                  onChange={(e) => {
+                    setFilterDate(e.target.value)
+                    setDailyExportError('')
+                    setSelectedDailyId(null)
+                    selectedDailyIdRef.current = null
+                    setWhatsAppFile(null)
+                  }}
+                  className={fieldClass}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={openMapModal}
+                className="inline-flex h-10 items-center gap-1.5 rounded-md bg-indigo-600 px-3 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                <FiPlus className="h-4 w-4" aria-hidden />
+                Map resource
+              </button>
+              <div className="relative" ref={dailyChooserRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowDailyColumnChooser((prev) => !prev)}
+                  className="inline-flex h-10 items-center rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  aria-expanded={showDailyColumnChooser}
+                  aria-haspopup="dialog"
+                >
+                  Column Chooser
+                </button>
+                {showDailyColumnChooser ? (
+                  <div
+                    className="absolute right-0 top-full z-50 mt-1 max-h-72 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
+                    role="dialog"
+                    aria-label="Column chooser"
+                  >
+                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Columns
+                    </p>
+                    <div className="space-y-0.5">
+                      {dailyColumnOrder
+                        .filter((id) => id !== 'actions' && id !== 'select')
+                        .map((colId) => (
+                          <label
+                            key={colId}
+                            className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={dailyColumnVisibility[colId] !== false}
+                              onChange={() =>
+                                setDailyColumnVisibility((prev) => ({
+                                  ...prev,
+                                  [colId]: !(prev[colId] !== false),
+                                }))
+                              }
+                            />
+                            <span>{DAILY_COLUMN_LABEL[colId] || colId}</span>
+                          </label>
+                        ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+        </div>
+      ) : (
+        <PageHeader
+          eyebrow="Billing · Patient resources"
+          title="Resource Booking"
+          description="Map Wix, Zoho, or Custom API resources to patients · month-end via resource invoices"
+        />
+      )}
+
+      {banner ? (
+        <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>
+      ) : null}
+
+      {tab === 'daily' ? (
+        <div className={`flex min-w-0 flex-col gap-3 ${selectedDailyRow ? 'pb-20' : ''}`}>
           {dailyExportError ? (
             <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
               {dailyExportError}
             </div>
           ) : null}
-          {dailyShareInfo ? (
-            <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800" role="status">
-              {dailyShareInfo}
-            </div>
-          ) : null}
-
           {mapsLoading ? (
             <div className="rounded-xl border border-slate-200 py-10 text-center text-sm text-slate-500">
               <span className="inline-flex items-center gap-2">
@@ -2227,7 +2263,6 @@ export default function ResourceBooking() {
                                 selectedDailyIdRef.current = row.id
                                 setSelectedDailyId(row.id)
                                 setDailyExportError('')
-                                setDailyShareInfo('')
                                 setWhatsAppFile(null)
                                 prepareDailyWhatsAppFile(row).catch(() => setWhatsAppFile(null))
                               }}
@@ -2276,6 +2311,68 @@ export default function ResourceBooking() {
               {dailyRows.length} mapping{dailyRows.length === 1 ? '' : 's'} · select one row for WhatsApp · drag
               column headers to reorder · Column Chooser toggles visibility
             </p>
+          ) : null}
+          {selectedDailyRow ? (
+            <div
+              className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white px-3 py-2 shadow-md"
+              role="region"
+              aria-label="Selected mapping actions"
+            >
+              <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-2">
+                <p className="mr-auto min-w-0 truncate text-xs text-slate-600">
+                  Selected{' '}
+                  <span className="font-semibold text-slate-900">
+                    {selectedDailyRow.patientName || selectedDailyRow.patient_name || 'mapping'}
+                  </span>
+                </p>
+                {dailyExportError ? (
+                  <p className="w-full text-xs text-rose-700 sm:w-auto" role="alert">
+                    {dailyExportError}
+                  </p>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={openDailyWhatsApp}
+                  disabled={whatsAppSending}
+                  className={`${toolbarAction} border border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`}
+                  aria-label="Share selected mapping on WhatsApp"
+                >
+                  {whatsAppSending && whatsAppSource === 'daily' ? (
+                    <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                  ) : (
+                    <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                  )}
+                  WhatsApp
+                </button>
+                <button
+                  type="button"
+                  onClick={exportDailyPdf}
+                  className={`${toolbarAction} border border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700`}
+                  aria-label="Export PDF"
+                >
+                  PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={exportDailyExcel}
+                  className={`${toolbarAction} border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800`}
+                  aria-label="Export Excel"
+                >
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    selectedDailyIdRef.current = null
+                    setSelectedDailyId(null)
+                    setWhatsAppFile(null)
+                  }}
+                  className={`${toolbarAction} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50`}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
           ) : null}
         </div>
       ) : (
@@ -2429,45 +2526,6 @@ export default function ResourceBooking() {
               onClick={openRecordPayment}
             >
               Record payment
-            </button>
-            <button
-              type="button"
-              onClick={openInvoiceWhatsApp}
-              disabled={
-                !invoicePatient ||
-                !invoiceLines.length ||
-                issuing ||
-                voiding ||
-                whatsAppSending ||
-                preparingInvoiceWhatsApp
-              }
-              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600 bg-emerald-600 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-              aria-label="Send month-end invoice on WhatsApp"
-              title={
-                invoiceRecordId == null || invoiceRecordId === ''
-                  ? 'Issue the month-end invoice first, then send it on WhatsApp.'
-                  : invoiceAlreadyVoided
-                    ? 'This invoice is voided and cannot be sent on WhatsApp.'
-                    : 'Send the cumulative month-end invoice on WhatsApp'
-              }
-            >
-              {(whatsAppSending && whatsAppSource === 'invoice') || preparingInvoiceWhatsApp ? (
-                <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
-              ) : (
-                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
-              )}
-              WhatsApp
-            </button>
-            <button type="button" className={btnSecondary} disabled={!invoicePatient || !invoiceLines.length} onClick={openPdfEditor}>
-              PDF
-            </button>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-700 bg-emerald-700 px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={!invoicePatient || !invoiceLines.length}
-              onClick={exportInvoiceExcel}
-            >
-              Excel
             </button>
           </div>
 
@@ -3439,6 +3497,24 @@ export default function ResourceBooking() {
             </div>
           ) : null}
         </div>
+      </Modal>
+      <Modal
+        open={Boolean(whatsAppSuccess)}
+        onClose={() => setWhatsAppSuccess('')}
+        title="WhatsApp sent"
+        labelledBy="rb-whatsapp-success-title"
+        footer={
+          <button
+            type="button"
+            className={`${btnPrimary} inline-flex items-center gap-1.5`}
+            onClick={() => setWhatsAppSuccess('')}
+            autoFocus
+          >
+            OK
+          </button>
+        }
+      >
+        <p className="text-sm text-slate-700">{whatsAppSuccess}</p>
       </Modal>
       <Modal
         open={paymentOpen}

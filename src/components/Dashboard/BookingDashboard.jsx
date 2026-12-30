@@ -97,6 +97,42 @@ const isValidBookingOrdering = (ordering) => {
 
 const DEFAULT_BOOKING_ORDERING = '-end_datetime';
 
+const readServiceDropdownList = (payload) => {
+  const list = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.results)
+      ? payload.results
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.services)
+          ? payload.services
+          : [];
+  return list
+    .map((service) => {
+      const id = service?.id ?? service?.service_id ?? service?.pk ?? null;
+      const name = String(service?.name || service?.service_name || '').trim();
+      if (id == null || id === '' || !name) return null;
+      return { ...service, id, name };
+    })
+    .filter(Boolean);
+};
+
+const serviceTypeLabel = (value) => {
+  const type = String(value || '').toUpperCase().replace(/[\s-]+/g, '_');
+  if (type === 'CLIENT_SIDE' || type === 'CLIENT') return 'Client Side';
+  if (type === 'IN_HOUSE') return 'In House';
+  if (type === 'OPD') return 'OPD';
+  return '';
+};
+
+const appendBookingServiceFilter = (params, serviceId) => {
+  if (serviceId == null || serviceId === '') return;
+  const id = encodeURIComponent(String(serviceId));
+  // List filters use the booking field name; service_id kept for the older query.
+  params.push(`service=${id}`);
+  params.push(`service_id=${id}`);
+};
+
 const PATIENT_NAME_ORDERING_OPTIONS = [
   { value: 'patient__first_name', label: 'A to Z' },
   { value: '-patient__first_name', label: 'Z to A' },
@@ -180,6 +216,8 @@ const BookingDashboard = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const fetchInProgressRef = useRef(false);
+  const pendingFetchRef = useRef(null);
+  const fetchCustomersRef = useRef(null);
   const pageSizeRef = useRef(DEFAULT_PAGE_SIZE);
   const endDatetimeOrderingRef = useRef('-end_datetime');
   const [alertState, setAlertState] = useState({ open: false, type: 'info', message: '' });
@@ -221,8 +259,9 @@ const BookingDashboard = () => {
 
   // Fetch invoice bookings from API
   const fetchCustomers = useCallback(async (url = null, searchQuery = '', orderFilter = null, serviceId = null, bookingType = null, statusFilter = '', startDate = '', endDate = '') => {
-    // Prevent duplicate concurrent calls
+    // Keep the latest request if one is already in flight
     if (fetchInProgressRef.current) {
+      pendingFetchRef.current = [url, searchQuery, orderFilter, serviceId, bookingType, statusFilter, startDate, endDate];
       return;
     }
 
@@ -269,10 +308,7 @@ const BookingDashboard = () => {
           }
         }
         
-        // Add service filter if provided
-        if (serviceId) {
-          params.push(`service_id=${serviceId}`);
-        }
+        appendBookingServiceFilter(params, serviceId);
         
         // Add booking type filter if provided
         if (bookingType) {
@@ -493,8 +529,15 @@ const BookingDashboard = () => {
     } finally {
       setIsLoading(false);
       fetchInProgressRef.current = false;
+      const pending = pendingFetchRef.current;
+      pendingFetchRef.current = null;
+      if (pending) {
+        fetchCustomersRef.current?.(...pending);
+      }
     }
   }, []); // Empty dependency array - function doesn't depend on any props or state
+
+  fetchCustomersRef.current = fetchCustomers;
 
   return (
     <div className="w-full">
@@ -1339,9 +1382,7 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
     if (appliedSearchQuery && appliedSearchQuery.trim()) {
       params.push(`search=${encodeURIComponent(appliedSearchQuery.trim())}`);
     }
-    if (selectedServiceId) {
-      params.push(`service_id=${selectedServiceId}`);
-    }
+    appendBookingServiceFilter(params, selectedServiceId);
     const apiBookingType = toApiBookingType(selectedLocation);
     if (apiBookingType) {
       params.push(`booking_type=${apiBookingType}`);
@@ -1447,17 +1488,24 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
 
       setIsLoadingAvailableServices(true);
       try {
-        const response = await axios.get(
-          `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/dropdown/`,
-          {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-            }
-          }
-        );
-
-        // Handle response - API returns direct array of services with venue list
-        const servicesData = Array.isArray(response.data) ? response.data : [];
+        const dropdownUrl = `${import.meta.env.VITE_BASEURL_CARE}/api/catalog/services/dropdown/`;
+        const headers = { Authorization: `Bearer ${accessToken}` };
+        const response = await axios.get(dropdownUrl, { headers });
+        let servicesData = readServiceDropdownList(response.data);
+        if (servicesData.length === 0) {
+          const typed = await Promise.all(
+            ['OPD', 'IN_HOUSE', 'CLIENT_SIDE'].map((service_type) =>
+              axios.get(dropdownUrl, { headers, params: { service_type } })
+            )
+          );
+          const seen = new Set();
+          servicesData = typed.flatMap((item) => readServiceDropdownList(item.data)).filter((service) => {
+            const key = String(service.id);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+        }
         setAvailableServices(servicesData);
       } catch (error) {
         console.error('Error fetching available services:', error);
@@ -1545,7 +1593,7 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
           updated[patientId] = updated[patientId].map(service => {
             // Only enrich if service_name is missing or empty (fallback for legacy data)
             if ((!service.service_name || service.service_name === '') && service.service_id) {
-              const foundService = availableServices.find(s => s.id === service.service_id);
+              const foundService = availableServices.find((s) => String(s.id) === String(service.service_id));
               if (foundService && foundService.name) {
                 return { ...service, service_name: foundService.name };
               }
@@ -1784,8 +1832,8 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
   };
 
   const handleServiceSelect = (serviceName, serviceId) => {
-    // Toggle: if same service is clicked, deselect it; otherwise select the new one
-    if (selectedService === serviceName) {
+    // Toggle by id so two services with the same name stay distinct
+    if (selectedServiceId != null && String(selectedServiceId) === String(serviceId)) {
       setSelectedService(null);
       setSelectedServiceId(null);
       // Fetch all data when filter is cleared
@@ -3123,7 +3171,8 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
           ) : availableServices.length > 0 ? (
             availableServices.map((service) => {
               const serviceName = service.name;
-              const isSelected = selectedService === serviceName;
+              const typeLabel = serviceTypeLabel(service.service_type);
+              const isSelected = selectedServiceId != null && String(selectedServiceId) === String(service.id);
               return (
                 <button
                   key={service.id}
@@ -3133,7 +3182,7 @@ const ViewCustomers = ({ customers, setCustomers, isLoading, error, nextUrl, pre
                     isSelected ? 'font-semibold text-indigo-700' : 'text-gray-700'
                   }`}
                 >
-                  {serviceName}
+                  {serviceName}{typeLabel ? ` · ${typeLabel}` : ''}
                 </button>
               );
             })

@@ -170,6 +170,12 @@ function mapVariant(variant) {
     choices,
     price: prices.actual,
     compareAtPrice: prices.compareAt,
+    averageBuyingPrice:
+      moneyAmount(variant?.averageBuyingPrice) ||
+      moneyAmount(variant?.costAndProfitData?.itemCost) ||
+      moneyAmount(variant?.costAndProfitData?.cost) ||
+      moneyAmount(variant?.cost) ||
+      '',
     stockQuantity:
       variant?.inventoryItem?.quantity ??
       variant?.stock?.quantity ??
@@ -642,6 +648,8 @@ function buildVariantPayload(variant, fallbackPrice, { existingVariant = null, r
         },
       }
     })
+  } else if (!hasOptions) {
+    payload.choices = []
   }
   return payload
 }
@@ -729,6 +737,9 @@ function buildProductBody(input, { forUpdate = false, existing = null } = {}) {
         },
       }
     })
+  } else if (forUpdate) {
+    // Wix ignores variantsInfo unless options is sent too. Simple products have none.
+    product.options = []
   }
 
   if (forUpdate && existing?.revision != null) {
