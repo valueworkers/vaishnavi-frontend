@@ -32,7 +32,6 @@ import Modal from '../wix-ui/Modal'
 import { EmptyState, ErrorState } from '../wix-ui/PageState'
 import CatalogResourcesPage from './CatalogResourcesPage'
 import ResourceExcelImportModal from './ResourceExcelImportModal'
-import WixCatalogSyncModal from './WixCatalogSyncModal'
 
 const EMPTY_FORM = {
   name: '',
@@ -519,7 +518,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
   const [catalogSource, setCatalogSource] = useState('wix')
   const [importOpen, setImportOpen] = useState(false)
   const [catalogReload, setCatalogReload] = useState(0)
-  const [wixSyncOpen, setWixSyncOpen] = useState(false)
   const [products, setProducts] = useState([])
   const [categories, setCategories] = useState([])
   const [allProductsId, setAllProductsId] = useState(null)
@@ -1246,12 +1244,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
         <FiUpload className="h-3.5 w-3.5" aria-hidden />
         Import Excel
       </button>
-      {catalogSource === 'custom' ? (
-        <button type="button" onClick={() => setWixSyncOpen(true)} className={btnSecondary}>
-          <FiRefreshCw className="h-3.5 w-3.5" aria-hidden />
-          Sync from Wix
-        </button>
-      ) : null}
       {isWix ? (
         <>
           <button
@@ -2062,16 +2054,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
           setCatalogReload((n) => n + 1)
         }}
       />
-      {wixSyncOpen ? (
-        <WixCatalogSyncModal
-          onClose={() => setWixSyncOpen(false)}
-          onChanged={() => setCatalogReload((n) => n + 1)}
-          onDone={(summary) => {
-            setWixSyncOpen(false)
-            setBanner({ type: 'success', text: summary })
-          }}
-        />
-      ) : null}
     </div>
   )
 }

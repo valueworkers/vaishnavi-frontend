@@ -824,7 +824,7 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
           description={
             q || activeFilter !== 'all'
               ? 'Try another search or Active filter (Active, Inactive, or All).'
-              : 'Use Import Excel or Sync from Wix to add resources.'
+              : 'Use Import Excel to add resources.'
           }
           actionLabel={activeFilter !== 'all' ? 'Show all' : ''}
           onAction={() => setActiveFilter('all')}
