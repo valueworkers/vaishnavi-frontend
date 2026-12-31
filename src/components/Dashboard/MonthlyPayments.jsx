@@ -760,7 +760,7 @@ const MonthlyPayments = () => {
 
   const yearOptions = useMemo(() => {
     const current = new Date().getFullYear();
-    return [current, current - 1, current - 2, current - 3];
+    return [current + 1, current, current - 1, current - 2, current - 3];
   }, []);
 
   const monthLabel = MONTH_OPTIONS.find((m) => m.value === paidMonth)?.label ?? String(paidMonth);

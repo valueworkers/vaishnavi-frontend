@@ -8,7 +8,6 @@ import {
   FiImage,
   FiLoader,
   FiPackage,
-  FiPlus,
   FiRefreshCw,
   FiSearch,
   FiTrash2,
@@ -791,15 +790,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
     setQ(searchInput.trim())
   }
 
-  const openCreate = () => {
-    setEditingId(null)
-    setForm({ ...EMPTY_FORM, categoryId: filterCategoryId || '' })
-    setFormError('')
-    setNewCategoryOpen(false)
-    setNewCategoryName('')
-    setModalOpen(true)
-  }
-
   const openEdit = async (product) => {
     setEditingId(product.id)
     setFormError('')
@@ -1274,10 +1264,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
             <FiRefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden />
             Refresh
           </button>
-          <button type="button" onClick={openCreate} className={btnPrimary}>
-            <FiPlus className="h-3.5 w-3.5" aria-hidden />
-            Add product
-          </button>
         </>
       ) : null}
     </div>
@@ -1450,9 +1436,7 @@ export default function ResourcesPage({ toolbarHost = null }) {
       ) : products.length === 0 ? (
         <EmptyState
           title="No products"
-          description="Add a Wix catalog product to use it as a resource in booking."
-          actionLabel="Add product"
-          onAction={openCreate}
+          description="Products in the Wix catalog show here."
           icon={<FiPackage className="h-7 w-7" aria-hidden />}
         />
       ) : (

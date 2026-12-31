@@ -16,6 +16,24 @@ function listFrom(payload) {
   return []
 }
 
+/** Venue options labelled by locality, or by full name when two venues share one. */
+export async function listVenueOptions() {
+  const res = await axios.get(`${base()}/api/catalog/venues/dropdown/`, { headers: authHeaders() })
+  const venues = listFrom(res.data)
+  const localityOf = (venue) => String(venue.locality || '').trim()
+  return venues
+    .map((venue) => {
+      const locality = localityOf(venue)
+      const unique = locality && venues.filter((row) => localityOf(row) === locality).length === 1
+      return {
+        id: String(venue.id),
+        name: unique ? locality : venue.name || `Venue ${venue.id}`,
+        venueName: venue.name || locality || `Venue ${venue.id}`,
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
 function money2(value) {
   const n = Number(value)
   return Number.isFinite(n) ? n.toFixed(2) : '0.00'
@@ -64,6 +82,7 @@ function normalizeResource(r) {
   const variants = Array.isArray(r.variants) ? r.variants.map(normalizeVariant).filter(Boolean) : []
   const prices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n))
   const rent = r.rent_price_per_unit_per_day
+  const photo = Array.isArray(r.photos) ? r.photos.find((p) => p.is_primary) || r.photos[0] : null
   const price =
     prices.length > 0
       ? Math.min(...prices)
@@ -88,7 +107,7 @@ function normalizeResource(r) {
     variants,
     tags: Array.isArray(r.tags) ? r.tags : [],
     photos: Array.isArray(r.photos) ? r.photos : [],
-    imageUrl: r.photos?.[0]?.url || r.image_url || r.imageUrl || '',
+    imageUrl: photo?.url || photo?.image_url || photo?.image || r.image_url || r.imageUrl || '',
   }
 }
 
@@ -198,6 +217,7 @@ export async function listCatalogResources({
   pageSize = 20,
   search = '',
   category = '',
+  brand = '',
   tags = '',
   ordering = '',
   isActive,
@@ -207,6 +227,7 @@ export async function listCatalogResources({
     page_size: pageSize,
     search: search || undefined,
     category: category || undefined,
+    brand: brand || undefined,
     tags: tags || undefined,
     ordering: ordering || undefined,
   }
@@ -221,6 +242,20 @@ export async function listCatalogResources({
     next: data?.next || null,
     previous: data?.previous || null,
   }
+}
+
+/** Every catalog resource that is not deleted, following `next` until the last page. */
+export async function listAllCatalogResources({ category = '', brand = '' } = {}) {
+  const rows = []
+  let page = 1
+  let next = true
+  while (next) {
+    const data = await listCatalogResources({ page, pageSize: 100, category, brand })
+    rows.push(...data.results)
+    next = Boolean(data.next) && data.results.length > 0
+    page += 1
+  }
+  return rows.filter((row) => row.is_deleted !== true)
 }
 
 export async function getCatalogResource(id) {
@@ -250,6 +285,73 @@ export async function replaceCatalogResource(id, payload) {
     headers: authHeaders({ 'Content-Type': 'application/json' }),
   })
   return normalizeResource(data)
+}
+
+/** Adds stock. Quantities are read-only on resources and variants; the server changes them from a receipt. */
+export async function receiveStock({ resourceId, variantId, receipt, invoiceFile }) {
+  const form = new FormData()
+  form.append('receipt', JSON.stringify(receipt))
+  if (invoiceFile) form.append('invoice_file', invoiceFile)
+  const path = variantId ? `${resourceId}/variants/${variantId}/` : `${resourceId}/`
+  await axios.patch(`${base()}/api/catalog/resources/${path}`, form, { headers: authHeaders() })
+}
+
+const toVendor = (row) => ({ id: String(row.id), name: row.name || `Vendor ${row.id}`, phone: row.phone || '', gstin: row.gstin || '' })
+
+export async function listVendors() {
+  const rows = []
+  let page = 1
+  let next = true
+  while (next) {
+    const { data } = await axios.get(`${base()}/api/catalog/vendors/`, {
+      headers: authHeaders(),
+      params: { page, page_size: 100 },
+    })
+    const list = listFrom(data)
+    rows.push(...list)
+    next = Boolean(data?.next) && list.length > 0
+    page += 1
+  }
+  return rows.map(toVendor).sort((a, b) => a.name.localeCompare(b.name))
+}
+
+const toCategory = (row) => ({ id: String(row.id), name: row.name || `Category ${row.id}` })
+
+export async function listResourceCategories() {
+  const rows = []
+  let page = 1
+  let next = true
+  while (next) {
+    const { data } = await axios.get(`${base()}/api/catalog/resource-categories/`, {
+      headers: authHeaders(),
+      params: { page, page_size: 100 },
+    })
+    const list = listFrom(data)
+    rows.push(...list)
+    next = Boolean(data?.next) && list.length > 0
+    page += 1
+  }
+  return rows.filter((row) => row?.id != null).map(toCategory).sort((a, b) => a.name.localeCompare(b.name))
+}
+
+export async function createResourceCategory({ name }) {
+  const { data } = await axios.post(
+    `${base()}/api/catalog/resource-categories/`,
+    { name },
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  const row = data?.data || data
+  if (row?.id == null) throw new Error('The server did not return the new category.')
+  return toCategory(row)
+}
+
+export async function createVendor({ name, phone, gstin = '' }) {
+  const { data } = await axios.post(
+    `${base()}/api/catalog/vendors/`,
+    { name, phone, gstin },
+    { headers: authHeaders({ 'Content-Type': 'application/json' }) }
+  )
+  return toVendor(data?.data || data)
 }
 
 export function variantWriteBody(v) {
@@ -472,6 +574,7 @@ export function buildCatalogResourceBody({
     is_active: isActive,
     variants: (variants || []).map((v) => ({
       ...(v.id ? { id: v.id } : {}),
+      ...(v.sku ? { sku: v.sku } : {}),
       option_values: v.option_values || { Type: v.label || 'Default', Quantity: '1' },
       price: money2(v.price),
       compare_at_price: money2(v.compareAtPrice || v.compare_at_price || 0),

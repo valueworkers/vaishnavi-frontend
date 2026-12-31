@@ -2247,7 +2247,7 @@ export default function PaymentMaster() {
   const effectiveYearForApi = yearType === "FY" ? selectedYear + 1 : selectedYear;
   const yearOptions = useMemo(() => {
     const current = new Date().getFullYear();
-    return [current, current - 1, current - 2, current - 3];
+    return [current + 1, current, current - 1, current - 2, current - 3];
   }, []);
 
   useEffect(() => {

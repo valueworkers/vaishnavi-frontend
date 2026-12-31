@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import axios from 'axios'
 import * as XLSX from 'xlsx'
-import { FiLoader, FiPlus, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
+import { FiLoader, FiPlus, FiSearch, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
 import { FaWhatsapp } from 'react-icons/fa'
 import {
   createPatientResource,
@@ -15,7 +15,6 @@ import {
   sendResourceInvoiceWhatsApp,
   getBillingPatient,
   getResourceInvoice,
-  listResourceInvoices,
   downloadCatalogResourcesBulkImportTemplate,
   importCatalogResourcesBulk,
   listCatalogResourcesDropdown,
@@ -521,6 +520,10 @@ export default function ResourceBooking({ toolbarHost = null }) {
   const [error, setError] = useState('')
   const [banner, setBanner] = useState(null)
   const [filterDate, setFilterDate] = useState(todayISO())
+  const [dailySearch, setDailySearch] = useState('')
+  const [dailySearchParam, setDailySearchParam] = useState('')
+  const dailySearchRef = useRef('')
+  const mapsRequestRef = useRef(0)
   const [modalOpen, setModalOpen] = useState(false)
   const [savingMap, setSavingMap] = useState(false)
   const [form, setForm] = useState(EMPTY_MAP)
@@ -631,26 +634,29 @@ export default function ResourceBooking({ toolbarHost = null }) {
     if (logoFileInputRef.current) logoFileInputRef.current.value = ''
   }
 
-  const loadMapsForDate = useCallback(async (date) => {
+  const loadMapsForDate = useCallback(async (date, search = dailySearchRef.current) => {
     if (!date) {
       setMaps([])
       return
     }
+    const request = ++mapsRequestRef.current
     setMapsLoading(true)
     try {
-      const data = await listPatientResources({ page: 1, pageSize: 100, date, ordering: '-date' })
+      const data = await listPatientResources({ page: 1, pageSize: 100, date, search, ordering: '-date' })
+      if (request !== mapsRequestRef.current) return
       setMaps(data.results || [])
       setSelectedDailyId(null)
       selectedDailyIdRef.current = null
       setWhatsAppFile(null)
     } catch (err) {
+      if (request !== mapsRequestRef.current) return
       setMaps([])
       setSelectedDailyId(null)
       selectedDailyIdRef.current = null
       setWhatsAppFile(null)
       setBanner({ type: 'error', text: friendlyCareResourcesError(err, 'Could not load mappings.') })
     } finally {
-      setMapsLoading(false)
+      if (request === mapsRequestRef.current) setMapsLoading(false)
     }
   }, [])
 
@@ -698,8 +704,14 @@ export default function ResourceBooking({ toolbarHost = null }) {
   }, [load])
 
   useEffect(() => {
-    if (tab === 'daily') loadMapsForDate(filterDate)
-  }, [tab, filterDate, loadMapsForDate])
+    dailySearchRef.current = dailySearch.trim()
+    const timer = setTimeout(() => setDailySearchParam(dailySearch.trim()), 400)
+    return () => clearTimeout(timer)
+  }, [dailySearch])
+
+  useEffect(() => {
+    if (tab === 'daily') loadMapsForDate(filterDate, dailySearchParam)
+  }, [tab, filterDate, dailySearchParam, loadMapsForDate])
 
   useEffect(() => {
     if (!banner) return undefined
@@ -1092,12 +1104,12 @@ export default function ResourceBooking({ toolbarHost = null }) {
     setCustomInvoicesLoading(true)
     setCustomInvoicesError('')
     try {
-      const data = await listResourceInvoices({
+      const data = await listPatientResources({
         page: customInvoicePage,
         pageSize: 20,
         patient: invoicePatient.id,
-        issueDateGte: customFrom,
-        issueDateLte: customTo,
+        dateGte: customFrom,
+        dateLte: customTo,
       })
       setCustomInvoices(Array.isArray(data.results) ? data.results : [])
       setCustomInvoiceCount(Number(data.count) || 0)
@@ -1105,7 +1117,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
       setCustomInvoices([])
       setCustomInvoiceCount(0)
       setCustomInvoicesError(
-        friendlyCareResourcesError(err, 'Could not load invoices for this date range.')
+        friendlyCareResourcesError(err, 'Could not load mappings for this date range.')
       )
     } finally {
       setCustomInvoicesLoading(false)
@@ -1113,7 +1125,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
   }, [invoicePatient, customFrom, customTo, customInvoicePage])
 
   const openCustomInvoice = useCallback(async (row) => {
-    const invoiceId = row?.id ?? row?.invoice_id ?? row?.invoice
+    const invoiceId = typeof row?.invoice === 'object' ? row.invoice?.id : row?.invoice ?? row?.invoice_id
     if (invoiceId == null || invoiceId === '') return
     setCustomSelectedId(invoiceId)
     setInvoiceLoading(true)
@@ -2058,6 +2070,22 @@ export default function ResourceBooking({ toolbarHost = null }) {
             </p>
           </div>
             <div className="flex shrink-0 flex-wrap items-end justify-end gap-2">
+              <div className="w-[12rem]">
+                <label htmlFor="rb-daily-search" className={labelClass}>
+                  Search patient
+                </label>
+                <div className="relative">
+                  <FiSearch className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" aria-hidden />
+                  <input
+                    id="rb-daily-search"
+                    type="search"
+                    value={dailySearch}
+                    onChange={(e) => setDailySearch(e.target.value)}
+                    placeholder="Patient name"
+                    className={`${fieldClass} pl-7`}
+                  />
+                </div>
+              </div>
               <div className="w-[11rem]">
                 <label htmlFor="rb-date" className={labelClass}>
                   Date
@@ -2158,7 +2186,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
             </div>
           ) : dailyRows.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 py-14 text-center text-sm text-slate-500">
-              No mappings for this date.
+              {dailySearchParam ? 'No mappings match this search.' : 'No mappings for this date.'}
             </div>
           ) : (
             <div
@@ -2543,7 +2571,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
             ) : !invoicePatient ? (
               <EmptyState title="Select a patient…" description="Custom summary requires a patient and a date range." />
             ) : customInvoicesLoading ? (
-              <LoadingState label="Loading invoices for this date range…" />
+              <LoadingState label="Loading mappings for this date range…" />
             ) : customInvoicesError ? (
               <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
                 <p>{customInvoicesError}</p>
@@ -2557,8 +2585,8 @@ export default function ResourceBooking({ toolbarHost = null }) {
               </div>
             ) : customInvoices.length === 0 ? (
               <EmptyState
-                title="No invoices in this date range"
-                description={`No resource invoices for this patient from ${customFrom} to ${customTo}.`}
+                title="No mappings in this date range"
+                description={`No resource mappings for this patient from ${customFrom} to ${customTo}.`}
               />
             ) : (
               <div className="flex min-w-0 flex-col gap-2">
@@ -2566,42 +2594,40 @@ export default function ResourceBooking({ toolbarHost = null }) {
                   <table className="w-full min-w-max border-collapse text-left text-[11px] text-slate-700">
                     <thead className="bg-slate-100">
                       <tr>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Date</th>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Resource</th>
+                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Variant</th>
+                        <th className="px-1.5 py-1.5 text-right font-semibold text-slate-800">Qty</th>
+                        <th className="px-1.5 py-1.5 text-right font-semibold text-slate-800">Amount</th>
                         <th className="px-1.5 py-1.5 font-semibold text-slate-800">Invoice #</th>
-                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Status</th>
-                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Issue date</th>
-                        <th className="px-1.5 py-1.5 font-semibold text-slate-800">Period</th>
-                        <th className="px-1.5 py-1.5 text-right font-semibold text-slate-800">Total</th>
                       </tr>
                     </thead>
                     <tbody>
                       {customInvoices.map((row) => {
-                        const rowId = row.id ?? row.invoice_id ?? row.invoice
-                        const selected = customSelectedId != null && String(customSelectedId) === String(rowId)
-                        const periodStart = String(row.period_start || row.billing_period?.period_start || '').slice(0, 10)
-                        const periodEnd = String(row.period_end || row.billing_period?.period_end || '').slice(0, 10)
+                        const invoiceId = typeof row.invoice === 'object' ? row.invoice?.id : row.invoice ?? row.invoice_id
+                        const selected = customSelectedId != null && invoiceId != null && String(customSelectedId) === String(invoiceId)
                         return (
                           <tr
-                            key={String(rowId)}
-                            className={`cursor-pointer border-t border-slate-100 hover:bg-slate-50/80 ${
-                              selected ? 'bg-indigo-50' : ''
-                            }`}
+                            key={String(row.id)}
+                            className={`border-t border-slate-100 hover:bg-slate-50/80 ${selected ? 'bg-indigo-50' : ''}`}
                           >
+                            <td className="px-1.5 py-1.5">{String(row.date || '').slice(0, 10) || '—'}</td>
+                            <td className="px-1.5 py-1.5">{row.resource_name || row.description || '—'}</td>
+                            <td className="px-1.5 py-1.5">{row.resource_variant_label || row.specification || '—'}</td>
+                            <td className="px-1.5 py-1.5 text-right tabular-nums">{row.quantity ?? '—'}</td>
+                            <td className="px-1.5 py-1.5 text-right tabular-nums">{moneyFixed(row.amount)}</td>
                             <td className="px-1.5 py-1.5">
-                              <button
-                                type="button"
-                                className="font-semibold text-indigo-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-                                onClick={() => openCustomInvoice(row)}
-                              >
-                                {row.invoice_number || rowId || '—'}
-                              </button>
-                            </td>
-                            <td className="px-1.5 py-1.5">{row.status || '—'}</td>
-                            <td className="px-1.5 py-1.5">{String(row.issue_date || '').slice(0, 10) || '—'}</td>
-                            <td className="px-1.5 py-1.5">
-                              {periodStart || periodEnd ? `${periodStart || '—'} → ${periodEnd || '—'}` : '—'}
-                            </td>
-                            <td className="px-1.5 py-1.5 text-right tabular-nums">
-                              {moneyFixed(row.total_amount ?? row.total)}
+                              {invoiceId != null && invoiceId !== '' ? (
+                                <button
+                                  type="button"
+                                  className="font-semibold text-indigo-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                                  onClick={() => openCustomInvoice(row)}
+                                >
+                                  {row.invoice_number || invoiceId}
+                                </button>
+                              ) : (
+                                '—'
+                              )}
                             </td>
                           </tr>
                         )
@@ -2611,7 +2637,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
                   <p>
-                    {customInvoiceCount} invoice{customInvoiceCount === 1 ? '' : 's'} · page {customInvoicePage}
+                    {customInvoiceCount} mapping{customInvoiceCount === 1 ? '' : 's'} · page {customInvoicePage}
                   </p>
                   <div className="flex gap-1">
                     <button
@@ -2633,7 +2659,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                   </div>
                 </div>
                 {!customSelectedId ? (
-                  <p className="text-[11px] text-slate-500">Select an invoice to see its lines.</p>
+                  <p className="text-[11px] text-slate-500">Select an invoice number to see its lines.</p>
                 ) : null}
               </div>
             )

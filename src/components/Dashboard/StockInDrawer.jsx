@@ -10,15 +10,17 @@ const MODES = [
 ]
 
 let lastLineKey = 0
-const newLine = () => ({ key: ++lastLineKey, name: '', sku: '', quantity: '', unitCost: '' })
+const newLine = () => ({ key: ++lastLineKey, name: '', sku: '', price: '', quantity: '', unitCost: '' })
 
 const blank = () => ({
   name: '',
   categoryId: '',
+  categoryName: '',
   reorderLevel: '5',
   itemId: '',
   variantId: '',
   locationId: '',
+  storageLocation: '',
   lines: [newLine()], // Add quantity uses only the first line's quantity and unit cost
   gstType: 'cgst_sgst', // cgst_sgst | igst
   gstRateValue: '9', // half for cgst_sgst, total for igst
@@ -48,25 +50,64 @@ export default function StockInDrawer({
   initial,
   items = [],
   categories = [],
+  categoriesStatus = 'ready',
+  onRetryCategories,
   locations = [],
+  locationsStatus = 'ready',
+  onRetryLocations,
   vendors = [],
+  vendorsStatus = 'ready',
+  onRetryVendors,
+  onLoadResource,
 }) {
   const [mode, setMode] = useState('resource')
   const [f, setF] = useState(blank)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [detail, setDetail] = useState(null)
+  const [detailStatus, setDetailStatus] = useState('idle') // idle | loading | ready | error
+  const [detailAttempt, setDetailAttempt] = useState(0)
 
   useEffect(() => {
-    if (!open) return undefined
+    if (!open) return
     setMode(initial?.mode || 'resource')
     setF({ ...blank(), itemId: initial?.itemId || '', variantId: initial?.variantId || '' })
+    setDetail(null)
+    setDetailStatus('idle')
     setError('')
+  }, [open, initial])
+
+  useEffect(() => {
+    if (!open || mode === 'resource' || !f.itemId || !onLoadResource) return undefined
+    let live = true
+    const keepVariant = initial?.itemId === f.itemId ? initial?.variantId || '' : ''
+    setDetail(null)
+    setDetailStatus('loading')
+    setF((prev) => ({ ...prev, variantId: keepVariant, locationId: '' }))
+    onLoadResource(f.itemId)
+      .then((row) => {
+        if (!live) return
+        setDetail(row)
+        setDetailStatus('ready')
+        setF((prev) => (prev.itemId === f.itemId ? { ...prev, locationId: row.venueId || '' } : prev))
+      })
+      .catch(() => {
+        if (!live) return
+        setDetailStatus('error')
+      })
+    return () => {
+      live = false
+    }
+  }, [open, mode, f.itemId, onLoadResource, detailAttempt, initial])
+
+  useEffect(() => {
+    if (!open || saving) return undefined
     const onKey = (e) => {
       if (e.key === 'Escape') onClose?.()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, initial, onClose])
+  }, [open, saving, onClose])
 
   if (!open) return null
 
@@ -91,7 +132,9 @@ export default function StockInDrawer({
   }
 
   const lines = mode === 'quantity' ? f.lines.slice(0, 1) : f.lines
-  const item = items.find((row) => String(row.id) === f.itemId)
+  const listed = items.find((row) => String(row.id) === f.itemId)
+  const item = detail && String(detail.id) === f.itemId ? detail : listed
+  const needsVariant = !item || item.variants.length > 0
   const isIgst = f.gstType === 'igst'
   const rateValue = Number(f.gstRateValue) || 0
   const cgstRate = isIgst ? 0 : rateValue
@@ -122,7 +165,11 @@ export default function StockInDrawer({
     ]
     if (mode === 'resource') need.push(['name', 'resource name'], ['categoryId', 'category'])
     else need.push(['itemId', 'resource'])
-    if (mode === 'quantity') need.push(['variantId', 'variant'])
+    if (mode === 'resource' && f.categoryId === NEW) need.push(['categoryName', 'category name'])
+    if (mode !== 'resource' && f.itemId && onLoadResource && detailStatus !== 'ready') {
+      return detailStatus === 'error' ? 'Could not load this resource. Try again.' : 'Wait for the resource details to load.'
+    }
+    if (mode === 'quantity' && needsVariant) need.push(['variantId', 'variant'])
     if (f.vendorId === NEW) need.push(['vendorName', 'vendor name'], ['vendorPhone', 'vendor phone'])
 
     const missing = need.filter(([key]) => !f[key] || !String(f[key]).trim()).map(([, label]) => label)
@@ -130,7 +177,7 @@ export default function StockInDrawer({
       ['quantity', 'quantity'],
       ['unitCost', 'unit cost'],
     ]
-    if (mode !== 'quantity') lineNeed.unshift(['name', 'name'], ['sku', 'SKU'])
+    if (mode !== 'quantity') lineNeed.unshift(['name', 'name'], ['sku', 'SKU'], ['price', 'selling price'])
     lines.forEach((line, index) => {
       const prefix = mode === 'quantity' ? '' : `variant ${index + 1} `
       lineNeed.forEach(([key, label]) => {
@@ -143,9 +190,12 @@ export default function StockInDrawer({
       return 'Quantity must be a whole number above 0.'
     }
     if (lines.some((line) => Number(line.unitCost) < 0)) return 'Unit cost cannot be negative.'
+    if (mode !== 'quantity' && lines.some((line) => Number(line.price) < 0)) return 'Selling price cannot be negative.'
 
     if (mode !== 'quantity') {
-      const existing = new Set(items.flatMap((row) => row.variants.map((v) => String(v.sku || '').toLowerCase())))
+      const existing = new Set(
+        items.flatMap((row) => (String(row.id) === f.itemId && detail ? detail : row).variants.map((v) => String(v.sku || '').toLowerCase())),
+      )
       const entered = new Set()
       for (const line of lines) {
         const sku = line.sku.trim().toLowerCase()
@@ -173,8 +223,10 @@ export default function StockInDrawer({
     const payload = {
       mode,
       locationId: f.locationId,
+      storageLocation: f.storageLocation.trim(),
+      gstType: f.gstType,
       variants: lines.map((line) => ({
-        ...(mode === 'quantity' ? { id: f.variantId } : { name: line.name.trim(), sku: line.sku.trim() }),
+        ...(mode === 'quantity' ? { id: f.variantId } : { name: line.name.trim(), sku: line.sku.trim(), price: Number(line.price) }),
         quantity: Number(line.quantity),
         unitCost: Number(line.unitCost),
       })),
@@ -191,7 +243,8 @@ export default function StockInDrawer({
     if (mode === 'resource') {
       payload.resource = {
         name: f.name.trim(),
-        categoryId: f.categoryId,
+        categoryId: f.categoryId === NEW ? '' : f.categoryId,
+        categoryName: f.categoryId === NEW ? f.categoryName.trim() : '',
         reorderLevel: Number(f.reorderLevel) || 0,
       }
     } else {
@@ -234,7 +287,7 @@ export default function StockInDrawer({
 
   return createPortal(
     <div className="fixed inset-0 z-[100] flex justify-end bg-slate-900/40" role="presentation">
-      <button type="button" className="absolute inset-0 cursor-default" aria-label="Close stock in" onClick={onClose} />
+      <button type="button" className="absolute inset-0 cursor-default" aria-label="Close stock in" onClick={onClose} disabled={saving} />
       <form
         className="relative flex h-dvh w-full max-w-lg flex-col bg-white shadow-xl"
         onSubmit={submit}
@@ -288,24 +341,48 @@ export default function StockInDrawer({
                   </label>
                   <label>
                     <span className={labelClass}>Category</span>
-                    <select className={fieldClass} value={f.categoryId} onChange={set('categoryId')}>
-                      <option value="">Select</option>
+                    <select
+                      className={`${fieldClass} disabled:cursor-not-allowed disabled:opacity-60`}
+                      value={f.categoryId}
+                      onChange={set('categoryId')}
+                      disabled={categoriesStatus !== 'ready'}
+                    >
+                      <option value="">{{ loading: 'Loading...', error: 'Unavailable' }[categoriesStatus] || 'Select'}</option>
                       {categories.map((row) => (
                         <option key={row.id} value={row.id}>
                           {row.name}
                         </option>
                       ))}
+                      <option value={NEW}>+ New category</option>
                     </select>
                   </label>
                   <label>
                     <span className={labelClass}>Reorder level</span>
                     <input className={fieldClass} type="number" min="0" value={f.reorderLevel} onChange={set('reorderLevel')} />
                   </label>
+                  {categoriesStatus === 'error' ? (
+                    <p className="text-xs text-rose-700 sm:col-span-2" role="alert">
+                      Could not load categories.{' '}
+                      <button
+                        type="button"
+                        onClick={onRetryCategories}
+                        className="min-h-8 font-semibold underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      >
+                        Retry
+                      </button>
+                    </p>
+                  ) : null}
+                  {f.categoryId === NEW ? (
+                    <label className="sm:col-span-2">
+                      <span className={labelClass}>Category name</span>
+                      <input className={fieldClass} value={f.categoryName} onChange={set('categoryName')} />
+                    </label>
+                  ) : null}
                 </>
               ) : (
                 <label className="sm:col-span-2">
                   <span className={labelClass}>Resource</span>
-                  <select className={fieldClass} value={f.itemId} onChange={set('itemId')}>
+                  <select className={fieldClass} value={f.itemId} onChange={set('itemId')} disabled={saving}>
                     <option value="">Select</option>
                     {items.map((row) => (
                       <option key={row.id} value={row.id}>
@@ -315,7 +392,24 @@ export default function StockInDrawer({
                   </select>
                 </label>
               )}
-              {mode === 'quantity' ? (
+              {mode !== 'resource' && detailStatus === 'loading' ? (
+                <p className="text-xs text-slate-500 sm:col-span-2" role="status">
+                  Loading resource details...
+                </p>
+              ) : null}
+              {mode !== 'resource' && detailStatus === 'error' ? (
+                <p className="text-xs text-rose-700 sm:col-span-2" role="alert">
+                  Could not load this resource.{' '}
+                  <button
+                    type="button"
+                    onClick={() => setDetailAttempt((n) => n + 1)}
+                    className="min-h-8 font-semibold underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    Retry
+                  </button>
+                </p>
+              ) : null}
+              {mode === 'quantity' && needsVariant ? (
                 <label className="sm:col-span-2">
                   <span className={labelClass}>Variant</span>
                   <select className={fieldClass} value={f.variantId} onChange={set('variantId')}>
@@ -330,14 +424,35 @@ export default function StockInDrawer({
               ) : null}
               <label className="sm:col-span-2">
                 <span className={labelClass}>Location</span>
-                <select className={fieldClass} value={f.locationId} onChange={set('locationId')}>
-                  <option value="">Select</option>
+                <select
+                  className={`${fieldClass} disabled:cursor-not-allowed disabled:opacity-60`}
+                  value={f.locationId}
+                  onChange={set('locationId')}
+                  disabled={locationsStatus !== 'ready' || detailStatus === 'loading'}
+                >
+                  <option value="">{{ loading: 'Loading...', error: 'Unavailable' }[locationsStatus] || 'Select'}</option>
                   {locations.map((row) => (
                     <option key={row.id} value={row.id}>
                       {row.name}
                     </option>
                   ))}
                 </select>
+              </label>
+              {locationsStatus === 'error' ? (
+                <p className="text-xs text-rose-700 sm:col-span-2" role="alert">
+                  Could not load locations.{' '}
+                  <button
+                    type="button"
+                    onClick={onRetryLocations}
+                    className="min-h-8 font-semibold underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    Retry
+                  </button>
+                </p>
+              ) : null}
+              <label className="sm:col-span-2">
+                <span className={labelClass}>Storage location (optional)</span>
+                <input className={fieldClass} value={f.storageLocation} onChange={set('storageLocation')} placeholder="e.g. Store A" />
               </label>
               {mode === 'quantity' ? quantityFields(lines[0]) : null}
               <label>
@@ -397,6 +512,10 @@ export default function StockInDrawer({
                       <span className={labelClass}>SKU</span>
                       <input className={fieldClass} value={line.sku} onChange={setLine(line.key, 'sku')} />
                     </label>
+                    <label className="sm:col-span-2">
+                      <span className={labelClass}>Selling price (₹)</span>
+                      <input className={fieldClass} type="number" min="0" step="0.01" value={line.price} onChange={setLine(line.key, 'price')} />
+                    </label>
                     {quantityFields(line)}
                   </div>
                 </fieldset>
@@ -418,8 +537,13 @@ export default function StockInDrawer({
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label className="sm:col-span-2">
                 <span className={labelClass}>Vendor</span>
-                <select className={fieldClass} value={f.vendorId} onChange={set('vendorId')}>
-                  <option value="">Select</option>
+                <select
+                  className={`${fieldClass} disabled:cursor-not-allowed disabled:opacity-60`}
+                  value={f.vendorId}
+                  onChange={set('vendorId')}
+                  disabled={vendorsStatus !== 'ready'}
+                >
+                  <option value="">{{ loading: 'Loading...', error: 'Unavailable' }[vendorsStatus] || 'Select'}</option>
                   {vendors.map((row) => (
                     <option key={row.id} value={row.id}>
                       {row.name}
@@ -428,6 +552,18 @@ export default function StockInDrawer({
                   <option value={NEW}>+ New vendor</option>
                 </select>
               </label>
+              {vendorsStatus === 'error' ? (
+                <p className="text-xs text-rose-700 sm:col-span-2" role="alert">
+                  Could not load vendors.{' '}
+                  <button
+                    type="button"
+                    onClick={onRetryVendors}
+                    className="min-h-8 font-semibold underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    Retry
+                  </button>
+                </p>
+              ) : null}
               {f.vendorId === NEW ? (
                 <>
                   <label>
@@ -483,7 +619,6 @@ export default function StockInDrawer({
               {error}
             </p>
           ) : null}
-          <p className="text-xs text-slate-500">Saved on this screen only until the inventory API is connected.</p>
         </div>
 
         <div className="border-t border-slate-200 px-3 py-2">

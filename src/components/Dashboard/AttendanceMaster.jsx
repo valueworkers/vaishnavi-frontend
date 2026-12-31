@@ -79,7 +79,7 @@ const reorderList = (list, fromId, toId) => {
 
 const AttendanceMaster = () => {
   const [now, setNow] = useState(() => new Date());
-  const [monthIndex, setMonthIndex] = useState(0);
+  const [monthIndex, setMonthIndex] = useState(1); // index 0 is next month
   const [searchInput, setSearchInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [filter, setFilter] = useState('all');
@@ -139,8 +139,8 @@ const AttendanceMaster = () => {
   }, [visibleCols]);
 
   const monthOptions = useMemo(() => {
-    return Array.from({ length: 8 }, (_, idx) => {
-      const d = new Date(now.getFullYear(), now.getMonth() - idx, 1);
+    return Array.from({ length: 9 }, (_, idx) => {
+      const d = new Date(now.getFullYear(), now.getMonth() + 1 - idx, 1);
       const year = d.getFullYear();
       const month = d.getMonth();
       const days = new Date(year, month + 1, 0).getDate();

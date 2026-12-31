@@ -738,7 +738,7 @@ const UnmappedPayments = () => {
   const yearOptions = useMemo(() => {
     const currentYear = new Date().getFullYear()
     const years = []
-    for (let y = currentYear; y >= currentYear - YEAR_RANGE; y -= 1) years.push(String(y))
+    for (let y = currentYear + 1; y >= currentYear - YEAR_RANGE; y -= 1) years.push(String(y))
     return years
   }, [])
 

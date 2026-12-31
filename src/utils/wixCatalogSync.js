@@ -3,7 +3,7 @@ import {
   createCatalogResource,
   createResourceVariant,
   getCatalogResource,
-  listCatalogResources,
+  listAllCatalogResources,
   listResourceVariants,
   updateCatalogResource,
   uploadCatalogPhoto,
@@ -92,22 +92,9 @@ async function loadWixProducts() {
   }))
 }
 
-async function loadCatalogResources() {
-  const rows = []
-  let page = 1
-  let next = true
-  while (next) {
-    const data = await listCatalogResources({ page, pageSize: 100 })
-    rows.push(...data.results)
-    next = Boolean(data.next) && data.results.length > 0
-    page += 1
-  }
-  return rows.filter((row) => row.is_deleted !== true)
-}
-
 /** Reads both catalogs and works out what Custom API is missing. Writes nothing. */
 export async function planWixCatalogSync() {
-  const [products, resources] = await Promise.all([loadWixProducts(), loadCatalogResources()])
+  const [products, resources] = await Promise.all([loadWixProducts(), listAllCatalogResources()])
   const plan = []
   for (const product of products) {
     const { resource } = planProduct(product, resources)

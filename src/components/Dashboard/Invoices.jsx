@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
-import { FiChevronDown, FiChevronUp, FiLoader, FiRefreshCw, FiSearch } from 'react-icons/fi'
+import { FiLoader, FiRefreshCw, FiSearch } from 'react-icons/fi'
 import * as XLSX from 'xlsx'
 import { openInvoiceDetailPdf } from '../../utils/invoiceDetailPdf'
 import { buildResourceWhatsAppPdfFile } from '../../utils/resourceWhatsAppPdf'
@@ -147,26 +147,8 @@ const withStatusFilter = (requestUrl, statusFilter) => {
   }
 }
 
-const BOOKING_TYPE_FILTER_PARAM = 'secondary_order__primary_order__booking_type'
-
-const withBookingTypeFilter = (requestUrl, bookingTypeFilter) => {
-  if (!requestUrl) return null
-  try {
-    const url = new URL(requestUrl)
-    const bookingType = String(bookingTypeFilter || '').trim().toUpperCase()
-    if (bookingType) {
-      url.searchParams.set(BOOKING_TYPE_FILTER_PARAM, bookingType)
-    } else {
-      url.searchParams.delete(BOOKING_TYPE_FILTER_PARAM)
-    }
-    return url.toString()
-  } catch {
-    return requestUrl
-  }
-}
-
-const applyInvoiceListFilters = (requestUrl, { searchTerm, statusFilter, bookingTypeFilter }) =>
-  withBookingTypeFilter(withStatusFilter(withSearch(requestUrl, searchTerm), statusFilter), bookingTypeFilter)
+const applyInvoiceListFilters = (requestUrl, { searchTerm, statusFilter }) =>
+  withStatusFilter(withSearch(requestUrl, searchTerm), statusFilter)
 
 const withListOrdering = (requestUrl, ordering) => {
   if (!requestUrl) return null
@@ -241,14 +223,24 @@ const LOCATION_TYPE_FILTER_OPTIONS = [
   { value: 'OPD', label: 'OPD' },
 ]
 
-const LOCATION_TYPE_FILTER_VALUES = LOCATION_TYPE_FILTER_OPTIONS.map((option) => option.value)
-
-const cycleLocationTypeFilter = (current, direction) => {
-  const values = LOCATION_TYPE_FILTER_VALUES
-  const idx = Math.max(0, values.indexOf(String(current || '')))
-  const nextIdx = (idx + direction + values.length) % values.length
-  return values[nextIdx]
+/** The API sends the type as location_type or booking_type, on the booking or the invoice. */
+const resolveLocationType = (invoice) => {
+  const booking = invoice?.booking || {}
+  const fromPayments = Array.isArray(invoice?.payments) ? invoice.payments.map((p) => p?.booking_type).find(Boolean) : ''
+  const type = String(
+    booking.location_type || booking.booking_type || invoice?.location_type || invoice?.booking_type || fromPayments || ''
+  )
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_')
+  return type === 'CLIENT' ? 'CLIENT_SIDE' : type
 }
+
+const LOCALITY_FILTER_OPTIONS = [
+  { value: '', label: 'All' },
+  { value: 'Hegde Nagar', label: 'Hegde Nagar', pattern: /hegde\s*nagar/i },
+  { value: 'Malleshwaram', label: 'Malleshwaram', pattern: /malles(?:h)?waram/i },
+]
 
 /** Collect paid_date values from invoice payments[]. */
 const extractPaidDates = (payments) => {
@@ -325,7 +317,7 @@ const flattenBookingInvoiceResults = (results) => {
           unwrapLocationText(booking.address) ||
           unwrapLocationText(booking.location) ||
           null,
-        booking_location_type: booking.location_type ?? null,
+        booking_location_type: resolveLocationType(invoice) || null,
         booking_service: booking.service ?? null,
         booking_package: booking.package ?? null,
         booking_location: unwrapLocationText(booking.location) || null,
@@ -643,6 +635,49 @@ const syncColumnsFromRecords = (records, setColumnOrder, setColumnVisibility) =>
   })
 }
 
+/** Header ▼ filter. Clicks outside [data-header-filter] close it. */
+const HeaderFilter = ({ label, valueLabel, active, open, onToggle, options, value, onSelect }) => (
+  <span className="relative shrink-0" data-header-filter>
+    <button
+      type="button"
+      draggable={false}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation()
+        onToggle()
+      }}
+      className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none transition-colors hover:bg-indigo-100 ${
+        active ? 'text-indigo-600' : 'text-gray-400'
+      }`}
+      title={`Filter by ${label}${active ? `: ${valueLabel}` : ''}`}
+      aria-label={`Filter by ${label}`}
+      aria-expanded={open}
+    >
+      ▼
+    </button>
+    {open ? (
+      <div
+        className="absolute right-0 top-full z-50 mt-1 max-h-56 w-44 overflow-y-auto rounded-md border border-gray-200 bg-white py-1 shadow-lg"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        {options.map((option) => (
+          <button
+            key={option.value || 'all'}
+            type="button"
+            onClick={() => onSelect(option.value)}
+            title={option.label}
+            className={`block w-full truncate px-2 py-1 text-left text-[11px] hover:bg-gray-50 ${
+              value === option.value ? 'font-semibold text-indigo-700' : 'text-gray-700'
+            }`}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    ) : null}
+  </span>
+)
+
 const reorderColumns = (order, sourceId, targetId) => {
   if (!sourceId || !targetId || sourceId === targetId) return order
   const sourceIndex = order.indexOf(sourceId)
@@ -663,16 +698,21 @@ const Invoices = () => {
   const [showStatusFilterMenu, setShowStatusFilterMenu] = useState(false)
   const statusFilterRef = useRef(null)
   const [bookingTypeFilter, setBookingTypeFilter] = useState('')
+  const [localityFilter, setLocalityFilter] = useState('')
+  const [openHeaderFilter, setOpenHeaderFilter] = useState('') // '' | locality | type
+  const [periodRows, setPeriodRows] = useState(null) // { key, status, rows } for the whole period
+  const [periodAttempt, setPeriodAttempt] = useState(0)
+  const [filterPage, setFilterPage] = useState({ key: '', page: 1 })
   const [listOrdering, setListOrdering] = useState('-total_invoice_amount')
   const [showAmountOrderingMenu, setShowAmountOrderingMenu] = useState(false)
   const amountOrderingRef = useRef(null)
   const [showPatientNameOrderingMenu, setShowPatientNameOrderingMenu] = useState(false)
   const patientNameOrderingRef = useRef(null)
-  const [invoices, setInvoices] = useState([])
-  const [isLoading, setIsLoading] = useState(false)
+  const [pageRows, setPageRows] = useState([])
+  const [isListLoading, setIsListLoading] = useState(false)
   const [isLoadingMore, setIsLoadingMore] = useState(false)
-  const [error, setError] = useState('')
-  const [pagination, setPagination] = useState({
+  const [listError, setError] = useState('')
+  const [listPagination, setPagination] = useState({
     next: null,
     previous: null,
     currentPage: 1,
@@ -731,7 +771,6 @@ const Invoices = () => {
           applyInvoiceListFilters(url.toString(), {
             searchTerm: appliedSearch,
             statusFilter,
-            bookingTypeFilter,
           }),
           listOrdering
         )
@@ -745,7 +784,6 @@ const Invoices = () => {
           applyInvoiceListFilters(withPeriod, {
             searchTerm: appliedSearch,
             statusFilter,
-            bookingTypeFilter,
           }),
           listOrdering
         )
@@ -759,7 +797,6 @@ const Invoices = () => {
       pageSize,
       appliedSearch,
       statusFilter,
-      bookingTypeFilter,
       listOrdering,
     ]
   )
@@ -777,14 +814,14 @@ const Invoices = () => {
     const token = localStorage.getItem('access_token')
     if (!token) {
       setError('Authorization token missing. Please log in again.')
-      setInvoices([])
+      setPageRows([])
       return
     }
 
     if (isPageNav) {
       setIsLoadingMore(true)
     } else {
-      setIsLoading(true)
+      setIsListLoading(true)
       setError('')
     }
 
@@ -795,7 +832,7 @@ const Invoices = () => {
       const data = response.data || {}
       const groups = Array.isArray(data.results) ? data.results : []
       const rows = flattenBookingInvoiceResults(groups)
-      setInvoices(rows)
+      setPageRows(rows)
       syncColumnsFromRecords(rows, setColumnOrder, setColumnVisibility)
       const total = Number(data.count ?? 0) || 0
       totalCountRef.current = total
@@ -809,9 +846,9 @@ const Invoices = () => {
     } catch (err) {
       console.error('Invoices load error:', err)
       setError(formatApiError(err))
-      setInvoices([])
+      setPageRows([])
     } finally {
-      setIsLoading(false)
+      setIsListLoading(false)
       setIsLoadingMore(false)
     }
   }
@@ -823,7 +860,7 @@ const Invoices = () => {
     }
     const requestUrl = buildInvoicesRequestUrl()
     if (requestUrl) fetchInvoices(requestUrl)
-  }, [baseUrl, invoiceYear, invoiceMonth, showAllMonths, pageSize, appliedSearch, statusFilter, bookingTypeFilter, listOrdering, buildInvoicesRequestUrl])
+  }, [baseUrl, invoiceYear, invoiceMonth, showAllMonths, pageSize, appliedSearch, statusFilter, listOrdering, buildInvoicesRequestUrl])
 
   useEffect(() => {
     if (!showColumnChooser) return
@@ -868,6 +905,126 @@ const Invoices = () => {
     document.addEventListener('mousedown', onDocClick)
     return () => document.removeEventListener('mousedown', onDocClick)
   }, [showPatientNameOrderingMenu])
+
+  useEffect(() => {
+    if (!openHeaderFilter) return
+    const onDocClick = (event) => {
+      if (!event.target.closest?.('[data-header-filter]')) setOpenHeaderFilter('')
+    }
+    const onKey = (event) => {
+      if (event.key === 'Escape') setOpenHeaderFilter('')
+    }
+    document.addEventListener('mousedown', onDocClick, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [openHeaderFilter])
+
+  // The invoices API has no locality or location type filter, so these two filter every invoice in the period here.
+  const periodUrl = useMemo(() => {
+    try {
+      const url = new URL(buildInvoicesRequestUrl())
+      url.searchParams.set('page_size', '100')
+      return url.toString()
+    } catch {
+      return ''
+    }
+  }, [buildInvoicesRequestUrl])
+  const periodKey = `${periodAttempt}|${periodUrl}`
+  const periodLoaded = periodRows?.key === periodKey
+  const isFiltering = Boolean(localityFilter || bookingTypeFilter)
+
+  useEffect(() => {
+    if (!isFiltering || periodLoaded || !periodUrl) return undefined
+    let active = true
+    const load = async () => {
+      const rows = []
+      const headers = { Authorization: `Bearer ${localStorage.getItem('access_token') || ''}` }
+      let next = true
+      for (let page = 1; next && active; page += 1) {
+        const url = new URL(periodUrl)
+        url.searchParams.set('page', String(page))
+        const { data } = await axios.get(url.toString(), { headers })
+        const groups = Array.isArray(data?.results) ? data.results : []
+        rows.push(...flattenBookingInvoiceResults(groups))
+        next = Boolean(data?.next) && groups.length > 0
+      }
+      return rows
+    }
+    load()
+      .then((rows) => {
+        if (active) setPeriodRows({ key: periodKey, status: 'ready', rows })
+      })
+      .catch((err) => {
+        console.error('Invoice filter load error:', err)
+        if (active) setPeriodRows({ key: periodKey, status: err?.response?.status === 401 ? 'expired' : 'error', rows: [] })
+      })
+    return () => {
+      active = false
+    }
+  }, [isFiltering, periodLoaded, periodUrl, periodKey])
+
+  const localityOption = LOCALITY_FILTER_OPTIONS.find((option) => option.value === localityFilter)
+
+  const filteredRows = useMemo(() => {
+    if (!isFiltering || !periodLoaded) return []
+    return periodRows.rows.filter(
+      (row) =>
+        (!localityOption?.pattern || localityOption.pattern.test(row.booking_locality || '')) &&
+        (!bookingTypeFilter || row.booking_location_type === bookingTypeFilter)
+    )
+  }, [isFiltering, periodLoaded, periodRows, localityOption, bookingTypeFilter])
+  const locationTypeMissing =
+    Boolean(bookingTypeFilter) &&
+    periodLoaded &&
+    periodRows.rows.length > 0 &&
+    periodRows.rows.every((row) => !row.booking_location_type)
+
+  const filterViewKey = [periodKey, localityFilter, bookingTypeFilter, pageSize].join('|')
+  const filteredPages = Math.max(1, Math.ceil(filteredRows.length / pageSize))
+  const filteredPage = filterPage.key === filterViewKey ? Math.min(filterPage.page, filteredPages) : 1
+  const invoices = useMemo(
+    () => (isFiltering ? filteredRows.slice((filteredPage - 1) * pageSize, filteredPage * pageSize) : pageRows),
+    [isFiltering, filteredRows, filteredPage, pageSize, pageRows]
+  )
+  const pagination = isFiltering
+    ? {
+        previous: filteredPage > 1,
+        next: filteredPage < filteredPages,
+        currentPage: filteredPage,
+        totalPages: filteredPages,
+        count: filteredRows.length,
+      }
+    : listPagination
+  const customerGroupCount = isFiltering
+    ? new Set(filteredRows.map((row) => `${row.user_id}|${row.patient_id}`)).size
+    : listPagination.count
+  const isLoading = isListLoading || (isFiltering && !periodLoaded && !listError)
+  const filterError =
+    isFiltering && periodLoaded && periodRows.status !== 'ready'
+      ? periodRows.status === 'expired'
+        ? 'Your login has expired. Please sign in again.'
+        : 'Could not load the invoices for this filter. Use Refresh to try again.'
+      : ''
+  const error = listError || filterError
+
+  const goToPage = (direction) => {
+    if (isFiltering) {
+      setFilterPage({ key: filterViewKey, page: filteredPage + direction })
+      return
+    }
+    const requestUrl = buildInvoicesRequestUrl(direction > 0 ? listPagination.next : listPagination.previous)
+    if (requestUrl) fetchInvoices(requestUrl, true)
+  }
+
+  const toggleHeaderFilter = (name) => {
+    setOpenHeaderFilter((prev) => (prev === name ? '' : name))
+    setShowStatusFilterMenu(false)
+    setShowAmountOrderingMenu(false)
+    setShowPatientNameOrderingMenu(false)
+  }
 
   const visibleColumns = useMemo(() => {
     const fromOrder = columnOrder.filter((id) => columnVisibility[id] !== false)
@@ -917,7 +1074,7 @@ const Invoices = () => {
     [bookingTypeFilter]
   )
 
-  const showTotalCountOption = pagination.count > 0 && pagination.count > PAGE_SIZE_PRESETS[PAGE_SIZE_PRESETS.length - 1]
+  const showTotalCountOption = listPagination.count > PAGE_SIZE_PRESETS[PAGE_SIZE_PRESETS.length - 1]
 
   const handleInvoiceNumberClick = useCallback(
     async (invoice) => {
@@ -1170,9 +1327,10 @@ const Invoices = () => {
       const periodSlug = showAllMonths ? `${invoiceYear}-all` : `${invoiceYear}-m${invoiceMonth}`
       const statusSlug = statusFilter ? `-${statusFilter.toLowerCase()}` : ''
       const bookingTypeSlug = bookingTypeFilter ? `-${bookingTypeFilter.toLowerCase()}` : ''
+      const localitySlug = localityFilter ? `-${localityFilter.toLowerCase().replace(/\s+/g, '-')}` : ''
       XLSX.writeFile(
         workbook,
-        `invoices-${periodSlug}${statusSlug}${bookingTypeSlug}-p${pagination.currentPage}-${stamp}.xlsx`
+        `invoices-${periodSlug}${statusSlug}${bookingTypeSlug}${localitySlug}-p${pagination.currentPage}-${stamp}.xlsx`
       )
     } catch (e) {
       setError(e?.message || 'Unable to export Excel file.')
@@ -1270,7 +1428,7 @@ const Invoices = () => {
               </option>
             ))}
             {showTotalCountOption ? (
-              <option value={String(pagination.count)}>All ({pagination.count})</option>
+              <option value={String(listPagination.count)}>All ({listPagination.count})</option>
             ) : null}
           </select>
         </label>
@@ -1328,6 +1486,7 @@ const Invoices = () => {
           <button
             type="button"
             onClick={() => {
+              setPeriodAttempt((n) => n + 1)
               const requestUrl = buildInvoicesRequestUrl()
               if (requestUrl) fetchInvoices(requestUrl)
             }}
@@ -1347,7 +1506,7 @@ const Invoices = () => {
         </div>
         <div className="rounded border border-slate-200 bg-white p-1.5">
           <p className="text-[9px] font-semibold uppercase text-slate-500">Customer groups</p>
-          <p className="text-xs font-bold text-slate-900">{pagination.count}</p>
+          <p className="text-xs font-bold text-slate-900">{customerGroupCount}</p>
         </div>
         <div className="rounded border border-slate-200 bg-white p-1.5">
           <p className="text-[9px] font-semibold uppercase text-slate-500">Invoice rows (this page)</p>
@@ -1367,9 +1526,13 @@ const Invoices = () => {
             No invoices found for {periodLabel}
             {statusFilter ? ` with status ${statusFilterLabel}` : ''}
             {bookingTypeFilter ? ` · location type ${bookingTypeFilterLabel}` : ''}
+            {localityFilter ? ` · locality ${localityFilter}` : ''}
             {appliedSearch ? ` matching "${appliedSearch}"` : ''}.
           </p>
-          {appliedSearch || statusFilter || bookingTypeFilter ? (
+          {locationTypeMissing ? (
+            <p className="mt-1 text-amber-700">The server did not send a location type for any of these invoices.</p>
+          ) : null}
+          {appliedSearch || statusFilter || isFiltering ? (
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
               {appliedSearch ? (
                 <button
@@ -1398,6 +1561,15 @@ const Invoices = () => {
                   Clear location type filter
                 </button>
               ) : null}
+              {localityFilter ? (
+                <button
+                  type="button"
+                  onClick={() => setLocalityFilter('')}
+                  className="rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                >
+                  Clear locality filter
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1405,7 +1577,7 @@ const Invoices = () => {
         <>
           <div
             className={`rounded border border-gray-200 bg-white min-w-0 max-w-full overflow-x-auto ${
-              showStatusFilterMenu || showAmountOrderingMenu || showPatientNameOrderingMenu || invoices.length <= 4
+              openHeaderFilter || showStatusFilterMenu || showAmountOrderingMenu || showPatientNameOrderingMenu || invoices.length <= 4
                 ? 'min-h-[16rem]'
                 : ''
             }`}
@@ -1605,42 +1777,34 @@ const Invoices = () => {
                           </span>
                         ) : null}
                         {colId === 'booking_location_type' ? (
-                          <span
-                            className="ml-0.5 inline-flex flex-col items-center justify-center gap-0"
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              draggable={false}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setBookingTypeFilter((prev) => cycleLocationTypeFilter(prev, -1))
-                              }}
-                              className={`rounded p-0 leading-none transition-colors hover:bg-indigo-100 ${
-                                bookingTypeFilter ? 'text-indigo-600' : 'text-gray-400'
-                              }`}
-                              title={`Location type filter: ${bookingTypeFilterLabel} (previous)`}
-                              aria-label="Previous location type filter"
-                            >
-                              <FiChevronUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              draggable={false}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setBookingTypeFilter((prev) => cycleLocationTypeFilter(prev, 1))
-                              }}
-                              className={`-mt-0.5 rounded p-0 leading-none transition-colors hover:bg-indigo-100 ${
-                                bookingTypeFilter ? 'text-indigo-600' : 'text-gray-400'
-                              }`}
-                              title={`Location type filter: ${bookingTypeFilterLabel} (next)`}
-                              aria-label="Next location type filter"
-                            >
-                              <FiChevronDown className="h-3.5 w-3.5" />
-                            </button>
-                          </span>
+                          <HeaderFilter
+                            label="location type"
+                            valueLabel={bookingTypeFilterLabel}
+                            active={Boolean(bookingTypeFilter)}
+                            open={openHeaderFilter === 'type'}
+                            onToggle={() => toggleHeaderFilter('type')}
+                            options={LOCATION_TYPE_FILTER_OPTIONS}
+                            value={bookingTypeFilter}
+                            onSelect={(value) => {
+                              setBookingTypeFilter(value)
+                              setOpenHeaderFilter('')
+                            }}
+                          />
+                        ) : null}
+                        {colId === 'booking_locality' ? (
+                          <HeaderFilter
+                            label="locality"
+                            valueLabel={localityFilter}
+                            active={Boolean(localityFilter)}
+                            open={openHeaderFilter === 'locality'}
+                            onToggle={() => toggleHeaderFilter('locality')}
+                            options={LOCALITY_FILTER_OPTIONS}
+                            value={localityFilter}
+                            onSelect={(value) => {
+                              setLocalityFilter(value)
+                              setOpenHeaderFilter('')
+                            }}
+                          />
                         ) : null}
                       </span>
                     </th>
@@ -1681,10 +1845,7 @@ const Invoices = () => {
               <button
                 type="button"
                 disabled={!pagination.previous || isLoading || isLoadingMore}
-                onClick={() => {
-                  const requestUrl = buildInvoicesRequestUrl(pagination.previous)
-                  if (requestUrl) fetchInvoices(requestUrl, true)
-                }}
+                onClick={() => goToPage(-1)}
                 className="rounded border border-slate-300 bg-white px-2 py-1 font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Previous
@@ -1692,10 +1853,7 @@ const Invoices = () => {
               <button
                 type="button"
                 disabled={!pagination.next || isLoading || isLoadingMore}
-                onClick={() => {
-                  const requestUrl = buildInvoicesRequestUrl(pagination.next)
-                  if (requestUrl) fetchInvoices(requestUrl, true)
-                }}
+                onClick={() => goToPage(1)}
                 className="rounded border border-slate-300 bg-white px-2 py-1 font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Next
