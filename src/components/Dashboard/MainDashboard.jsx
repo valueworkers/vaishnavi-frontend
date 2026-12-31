@@ -5,7 +5,8 @@ import { hasOwnerPrivileges, getUserType, isOpsRole, USER_TYPES } from '../../ut
 // Lazy load all dashboard components to prevent unnecessary API calls
 const VenuesDashboard = lazy(() => import('./VenuesDashboard'));
 const ServiceDashboard = lazy(() => import('./ServiceDashboard'));
-const ResourcesDashboard = lazy(() => import('./ResourcesDashboard'));
+const ResourcesPage = lazy(() => import('./ResourcesPage'));
+const ResourceBooking = lazy(() => import('./ResourceBooking'));
 const InventoryManagementPage = lazy(() => import('./InventoryManagementPage'));
 const StaffDashboard = lazy(() => import('./StaffDashboard'));
 const StaffForHire = lazy(() => import('./StaffForHire'));
@@ -72,7 +73,7 @@ const MainDashboard = () => {
   const [analyticsDropdown, setAnalyticsDropdown] = useState(false);
   const [selectedAnalyticsType, setSelectedAnalyticsType] = useState(null); // 'attendance-master' | 'payment-master' | 'unmapped-payments' | 'kpi' | 'wallet' | 'reminders' | 'notifications' | null
   const [resourcesDropdown, setResourcesDropdown] = useState(false);
-  const [selectedResourcesType, setSelectedResourcesType] = useState(null); // 'resources' | 'inventory-management' | null
+  const [selectedResourcesType, setSelectedResourcesType] = useState(null); // 'resources' | 'resource-booking' | 'inventory-management' | null
 
   useEffect(() => {
     const checkAuthStatus = () => {
@@ -209,7 +210,7 @@ const MainDashboard = () => {
       navigate(`/dashboard?section=attendance-master`, { replace: true });
     } else if (sectionParam === 'erm') {
       setSelected('emr');
-    } else if (sectionParam === 'resources' || sectionParam === 'inventory-management') {
+    } else if (sectionParam === 'resources' || sectionParam === 'resource-booking' || sectionParam === 'inventory-management') {
       setSelected('resources');
       setResourcesDropdown(true);
       setSelectedResourcesType(sectionParam);
@@ -250,7 +251,10 @@ const MainDashboard = () => {
     if (selected !== 'resources') {
       setSelectedResourcesType(null);
     } else if (selectedResourcesType === null) {
-      const nextResourcesType = sectionParamInUrl === 'inventory-management' ? 'inventory-management' : 'resources';
+      const nextResourcesType =
+        sectionParamInUrl === 'inventory-management' || sectionParamInUrl === 'resource-booking'
+          ? sectionParamInUrl
+          : 'resources';
       setSelectedResourcesType(nextResourcesType);
       setResourcesDropdown(true);
       navigate(`/dashboard?section=${nextResourcesType}`, { replace: true });
@@ -319,7 +323,9 @@ const MainDashboard = () => {
       }
     }
     if (selected === 'resources') {
-      return selectedResourcesType === 'inventory-management' ? InventoryManagementPage : ResourcesDashboard;
+      if (selectedResourcesType === 'inventory-management') return InventoryManagementPage;
+      if (selectedResourcesType === 'resource-booking') return ResourceBooking;
+      return ResourcesPage;
     }
     if (selected === 'manage-customer') {
       const customerType = selectedCustomerType || 'booking';
@@ -544,6 +550,22 @@ const MainDashboard = () => {
                       )}
                       {isResources && isDropdownOpen && (
                         <div className="ml-4 mt-1 mb-1 space-y-1">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelected('resources');
+                              setSelectedResourcesType('resource-booking');
+                              navigate(`/dashboard?section=resource-booking`, { replace: true });
+                            }}
+                            className={
+                              'w-full text-left px-3 py-0.5 rounded-lg text-xs focus:outline-none transition-all ' +
+                              (selectedResourcesType === 'resource-booking'
+                                ? 'font-semibold bg-indigo-50 text-indigo-700 border-l-2 border-indigo-400'
+                                : 'font-normal text-gray-600 hover:bg-gray-50')
+                            }
+                          >
+                            Resource Booking
+                          </button>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();

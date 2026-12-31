@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import axios from 'axios'
 import * as XLSX from 'xlsx'
-import { FiLoader, FiPlus, FiSearch, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
+import { FiArrowLeft, FiLoader, FiPlus, FiSearch, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
 import { FaWhatsapp } from 'react-icons/fa'
 import {
   createPatientResource,
@@ -284,6 +284,107 @@ function loadDailyColumnVisibility() {
   }
 }
 
+const SUMMARY_LS_ORDER = 'resourceBooking_summary_columnOrder'
+const SUMMARY_LS_VIS = 'resourceBooking_summary_columnVisibility'
+const SUMMARY_DETAIL_LS_ORDER = 'resourceBooking_summaryDetail_columnOrder'
+const SUMMARY_DETAIL_LS_VIS = 'resourceBooking_summaryDetail_columnVisibility'
+const SUMMARY_COLUMNS = [
+  { id: 'patientName', label: 'Patient' },
+  { id: 'lines', label: 'Mappings' },
+  { id: 'qty', label: 'Qty' },
+  { id: 'amount', label: 'Amount' },
+]
+const SUMMARY_COLUMN_IDS = SUMMARY_COLUMNS.map((c) => c.id)
+const SUMMARY_COLUMN_LABEL = Object.fromEntries(SUMMARY_COLUMNS.map((c) => [c.id, c.label]))
+const SUMMARY_NUMERIC = new Set(['lines', 'qty', 'amount'])
+const SUMMARY_DETAIL_COLUMNS = DAILY_COLUMNS.filter(
+  (col) => col.id !== 'select' && col.id !== 'actions' && col.id !== 'patient_name' && col.id !== 'patient'
+)
+const SUMMARY_DETAIL_IDS = SUMMARY_DETAIL_COLUMNS.map((c) => c.id)
+const SUMMARY_DETAIL_LABEL = Object.fromEntries(SUMMARY_DETAIL_COLUMNS.map((c) => [c.id, c.label]))
+const SUMMARY_DETAIL_NUMERIC = new Set([
+  'quantity',
+  'unit_price',
+  'discount_percent',
+  'discount_amount',
+  'gst_rate',
+  'taxable_value',
+  'cgst_amount',
+  'sgst_amount',
+  'igst_amount',
+  'amount',
+])
+
+function loadStoredColumnOrder(key, ids) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]')
+    if (!Array.isArray(raw) || !raw.length) return [...ids]
+    const allowed = new Set(ids)
+    const next = raw.filter((id) => allowed.has(id))
+    for (const id of ids) {
+      if (!next.includes(id)) next.push(id)
+    }
+    return next
+  } catch {
+    return [...ids]
+  }
+}
+
+function loadStoredColumnVisibility(key, ids, hidden = new Set()) {
+  const base = Object.fromEntries(ids.map((id) => [id, !hidden.has(id)]))
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || '{}')
+    if (!saved || typeof saved !== 'object') return base
+    for (const id of ids) {
+      if (typeof saved[id] === 'boolean') base[id] = saved[id]
+    }
+    if (!ids.some((id) => base[id] !== false)) base[ids[0]] = true
+    return base
+  } catch {
+    return base
+  }
+}
+
+function reorderPlainColumns(order, fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return order
+  const next = order.filter((id) => id !== fromId)
+  const toIdx = next.indexOf(toId)
+  if (toIdx < 0) return order
+  next.splice(toIdx, 0, fromId)
+  return next
+}
+
+function summaryListValue(row, colId) {
+  if (colId === 'patientName') return row.patientName || ''
+  return row[colId]
+}
+
+function summaryDetailValue(row, colId) {
+  const text = dailyCellText(row, colId)
+  return text === '—' ? '' : text
+}
+
+function applySummaryView(rows, { filters, sort, valueOf, numeric }) {
+  const next = rows.filter((row) =>
+    Object.entries(filters).every(([colId, query]) => {
+      const q = String(query || '').trim().toLowerCase()
+      if (!q) return true
+      return String(valueOf(row, colId) ?? '')
+        .toLowerCase()
+        .includes(q)
+    })
+  )
+  if (!sort.col || !sort.dir) return next
+  return [...next].sort((a, b) => {
+    const av = valueOf(a, sort.col)
+    const bv = valueOf(b, sort.col)
+    const cmp = numeric.has(sort.col)
+      ? (Number(av) || 0) - (Number(bv) || 0)
+      : String(av ?? '').localeCompare(String(bv ?? ''), undefined, { sensitivity: 'base' })
+    return sort.dir === 'desc' ? -cmp : cmp
+  })
+}
+
 function reorderDailyColumns(order, fromId, toId) {
   if (!fromId || !toId || fromId === toId) return order
   if (
@@ -541,8 +642,26 @@ export default function ResourceBooking({ toolbarHost = null }) {
   const [dailyColumnVisibility, setDailyColumnVisibility] = useState(loadDailyColumnVisibility)
   const [showDailyColumnChooser, setShowDailyColumnChooser] = useState(false)
   const [dragDailyColId, setDragDailyColId] = useState(null)
+  const [summaryListOrder, setSummaryListOrder] = useState(() => loadStoredColumnOrder(SUMMARY_LS_ORDER, SUMMARY_COLUMN_IDS))
+  const [summaryListVisibility, setSummaryListVisibility] = useState(() =>
+    loadStoredColumnVisibility(SUMMARY_LS_VIS, SUMMARY_COLUMN_IDS)
+  )
+  const [summaryDetailOrder, setSummaryDetailOrder] = useState(() =>
+    loadStoredColumnOrder(SUMMARY_DETAIL_LS_ORDER, SUMMARY_DETAIL_IDS)
+  )
+  const [summaryDetailVisibility, setSummaryDetailVisibility] = useState(() =>
+    loadStoredColumnVisibility(SUMMARY_DETAIL_LS_VIS, SUMMARY_DETAIL_IDS, DAILY_DEFAULT_HIDDEN)
+  )
+  const [showSummaryColumnChooser, setShowSummaryColumnChooser] = useState(false)
+  const [dragSummaryColId, setDragSummaryColId] = useState(null)
+  const [summaryListSort, setSummaryListSort] = useState({ col: '', dir: '' })
+  const [summaryDetailSort, setSummaryDetailSort] = useState({ col: '', dir: '' })
+  const [summaryListFilters, setSummaryListFilters] = useState({})
+  const [summaryDetailFilters, setSummaryDetailFilters] = useState({})
+  const [summaryMenuCol, setSummaryMenuCol] = useState('')
   const [dailyExportError, setDailyExportError] = useState('')
   const [selectedDailyId, setSelectedDailyId] = useState(null)
+  const [summaryPatientKey, setSummaryPatientKey] = useState(null)
   const [whatsAppOpen, setWhatsAppOpen] = useState(false)
   const [whatsAppSuccess, setWhatsAppSuccess] = useState('')
   const [whatsAppPhone, setWhatsAppPhone] = useState('')
@@ -561,6 +680,8 @@ export default function ResourceBooking({ toolbarHost = null }) {
   const [downloadingTemplate, setDownloadingTemplate] = useState(false)
   const importFileRef = useRef(null)
   const dailyChooserRef = useRef(null)
+  const summaryChooserRef = useRef(null)
+  const summaryMenuRef = useRef(null)
   const [invoiceLoading, setInvoiceLoading] = useState(false)
   const [invoiceData, setInvoiceData] = useState(null)
   const [issuing, setIssuing] = useState(false)
@@ -716,7 +837,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
   }, [dailySearch])
 
   useEffect(() => {
-    if (tab === 'daily') loadMapsForDate(filterDate, dailySearchParam)
+    if (tab === 'daily' || tab === 'summary') loadMapsForDate(filterDate, dailySearchParam)
   }, [tab, filterDate, dailySearchParam, loadMapsForDate])
 
   useEffect(() => {
@@ -742,6 +863,38 @@ export default function ResourceBooking({ toolbarHost = null }) {
   }, [dailyColumnVisibility])
 
   useEffect(() => {
+    try {
+      localStorage.setItem(SUMMARY_LS_ORDER, JSON.stringify(summaryListOrder))
+    } catch {
+      /* ignore */
+    }
+  }, [summaryListOrder])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUMMARY_LS_VIS, JSON.stringify(summaryListVisibility))
+    } catch {
+      /* ignore */
+    }
+  }, [summaryListVisibility])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUMMARY_DETAIL_LS_ORDER, JSON.stringify(summaryDetailOrder))
+    } catch {
+      /* ignore */
+    }
+  }, [summaryDetailOrder])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUMMARY_DETAIL_LS_VIS, JSON.stringify(summaryDetailVisibility))
+    } catch {
+      /* ignore */
+    }
+  }, [summaryDetailVisibility])
+
+  useEffect(() => {
     if (!showDailyColumnChooser) return undefined
     const onDoc = (e) => {
       if (dailyChooserRef.current && !dailyChooserRef.current.contains(e.target)) {
@@ -758,6 +911,40 @@ export default function ResourceBooking({ toolbarHost = null }) {
       document.removeEventListener('keydown', onKey)
     }
   }, [showDailyColumnChooser])
+
+  useEffect(() => {
+    if (!showSummaryColumnChooser) return undefined
+    const onDoc = (e) => {
+      if (summaryChooserRef.current && !summaryChooserRef.current.contains(e.target)) {
+        setShowSummaryColumnChooser(false)
+      }
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setShowSummaryColumnChooser(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [showSummaryColumnChooser])
+
+  useEffect(() => {
+    if (!summaryMenuCol) return undefined
+    const onDoc = (e) => {
+      if (summaryMenuRef.current && !summaryMenuRef.current.contains(e.target)) setSummaryMenuCol('')
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') setSummaryMenuCol('')
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [summaryMenuCol])
 
   useEffect(() => {
     try {
@@ -825,6 +1012,120 @@ export default function ResourceBooking({ toolbarHost = null }) {
     selectedDailyId == null
       ? null
       : dailyRows.find((row) => String(row.id) === String(selectedDailyId)) || null
+
+  const mappingPatientKey = (row) => String(row.patientId || row.patient || row.patientName || row.id)
+
+  const dailySummaryRows = useMemo(() => {
+    const groups = new Map()
+    for (const row of dailyRows) {
+      const key = mappingPatientKey(row)
+      const current = groups.get(key) || {
+        key,
+        patientName: row.patientName || row.patient_name || 'Patient',
+        lines: 0,
+        qty: 0,
+        amount: 0,
+      }
+      current.lines += 1
+      current.qty += Number(row.quantity ?? row.qty) || 0
+      current.amount += Number(row.amount) || 0
+      groups.set(key, current)
+    }
+    return [...groups.values()].sort((a, b) => a.patientName.localeCompare(b.patientName))
+  }, [dailyRows])
+
+  const summaryPatientRows = useMemo(() => {
+    if (!summaryPatientKey) return []
+    return dailyRows.filter((row) => mappingPatientKey(row) === summaryPatientKey)
+  }, [dailyRows, summaryPatientKey])
+
+  const summaryPatient = dailySummaryRows.find((row) => row.key === summaryPatientKey) || null
+
+  const summaryListVisible = useMemo(
+    () => summaryListOrder.filter((id) => summaryListVisibility[id] !== false),
+    [summaryListOrder, summaryListVisibility]
+  )
+  const summaryDetailVisible = useMemo(
+    () => summaryDetailOrder.filter((id) => summaryDetailVisibility[id] !== false),
+    [summaryDetailOrder, summaryDetailVisibility]
+  )
+  const visibleSummaryRows = useMemo(
+    () =>
+      applySummaryView(dailySummaryRows, {
+        filters: summaryListFilters,
+        sort: summaryListSort,
+        valueOf: summaryListValue,
+        numeric: SUMMARY_NUMERIC,
+      }),
+    [dailySummaryRows, summaryListFilters, summaryListSort]
+  )
+  const visibleSummaryPatientRows = useMemo(
+    () =>
+      applySummaryView(summaryPatientRows, {
+        filters: summaryDetailFilters,
+        sort: summaryDetailSort,
+        valueOf: summaryDetailValue,
+        numeric: SUMMARY_DETAIL_NUMERIC,
+      }),
+    [summaryPatientRows, summaryDetailFilters, summaryDetailSort]
+  )
+  const summaryListFiltersActive =
+    Boolean(summaryListSort.col) ||
+    Object.values(summaryListFilters).some((value) => String(value || '').trim())
+  const summaryDetailFiltersActive =
+    Boolean(summaryDetailSort.col) ||
+    Object.values(summaryDetailFilters).some((value) => String(value || '').trim())
+
+  useEffect(() => {
+    if (!summaryPatientKey || mapsLoading) return
+    if (!dailySummaryRows.some((row) => row.key === summaryPatientKey)) setSummaryPatientKey(null)
+  }, [dailySummaryRows, mapsLoading, summaryPatientKey])
+
+  const openDailyView = (nextTab) => {
+    setTab(nextTab)
+    setMonthEndCustom(false)
+    setMonthEndDetailed(false)
+    setSelectedDailyId(null)
+    selectedDailyIdRef.current = null
+    setSummaryPatientKey(null)
+    setShowSummaryColumnChooser(false)
+    setSummaryMenuCol('')
+    setWhatsAppFile(null)
+  }
+
+  const openSummaryPatient = (key) => {
+    setSummaryPatientKey(key)
+    setSummaryMenuCol('')
+    setShowSummaryColumnChooser(false)
+    setDailyExportError('')
+    setWhatsAppFile(null)
+  }
+
+  const closeSummaryPatient = () => {
+    setSummaryPatientKey(null)
+    setSummaryMenuCol('')
+    setShowSummaryColumnChooser(false)
+    setDailyExportError('')
+    setWhatsAppFile(null)
+  }
+
+  const clearSummaryFilters = () => {
+    setSummaryListFilters({})
+    setSummaryDetailFilters({})
+    setSummaryListSort({ col: '', dir: '' })
+    setSummaryDetailSort({ col: '', dir: '' })
+    setSummaryMenuCol('')
+  }
+
+  const toggleSummaryColumn = (colId, detail) => {
+    const ids = detail ? SUMMARY_DETAIL_IDS : SUMMARY_COLUMN_IDS
+    const setVis = detail ? setSummaryDetailVisibility : setSummaryListVisibility
+    setVis((prev) => {
+      const nextOn = prev[colId] === false
+      if (!nextOn && ids.filter((id) => prev[id] !== false).length <= 1) return prev
+      return { ...prev, [colId]: nextOn }
+    })
+  }
 
   const exportDailyPdf = useCallback(() => {
     if (!dailyExportColumnIds.length) {
@@ -905,7 +1206,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
       )
       const sheet = XLSX.utils.aoa_to_sheet([headerRow, ...dataRows])
       const workbook = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(workbook, sheet, 'Daily Summary')
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Daily Detailed Info')
       XLSX.writeFile(workbook, `resource-mappings-${filterDate}.xlsx`)
     } catch (e) {
       setDailyExportError(e?.message || 'Unable to export Excel file.')
@@ -1547,17 +1848,17 @@ export default function ResourceBooking({ toolbarHost = null }) {
   const openWhatsAppSend = async ({ invoiceId, phoneHint, patientId, source, voided }) => {
     if (invoiceId == null || invoiceId === '') {
       const message = 'Issue the month-end invoice first, then send it on WhatsApp.'
-      if (source === 'daily') setDailyExportError(message)
+      if (source === 'daily' || source === 'summary') setDailyExportError(message)
       else setBanner({ type: 'error', text: message })
       return
     }
     if (voided) {
       const message = 'This invoice is voided and cannot be sent on WhatsApp.'
-      if (source === 'daily') setDailyExportError(message)
+      if (source === 'daily' || source === 'summary') setDailyExportError(message)
       else setBanner({ type: 'error', text: message })
       return
     }
-    if (source === 'daily') {
+    if (source === 'daily' || source === 'summary') {
       setDailyExportError('')
     }
     setWhatsAppSource(source)
@@ -1610,6 +1911,53 @@ export default function ResourceBooking({ toolbarHost = null }) {
     })
   }
 
+  const summaryPatientInvoice = (rows) => {
+    if (!rows.length) return { error: 'Open a patient, then share on WhatsApp.' }
+    const ids = rows.map((row) => resolveInvoiceId(row.invoice))
+    if (ids.some((id) => id == null || id === '')) {
+      return { error: 'Issue the month-end invoice first, then send it on WhatsApp.' }
+    }
+    const unique = [...new Set(ids.map(String))]
+    if (unique.length > 1) {
+      return { error: 'These mappings are on different invoices. Send each mapping from Daily Detailed Info.' }
+    }
+    const voided = rows.some((row) => {
+      const status = String(row.invoice_status || '').toUpperCase()
+      return status === 'VOID' || status === 'VOIDED' || status === 'CANCELLED'
+    })
+    if (voided) return { error: 'This invoice is voided and cannot be sent on WhatsApp.' }
+    return { invoiceId: unique[0] }
+  }
+
+  const openSummaryWhatsApp = async () => {
+    const rows = summaryPatientRows
+    const resolved = summaryPatientInvoice(rows)
+    if (resolved.error) {
+      setDailyExportError(resolved.error)
+      return
+    }
+    setWhatsAppFile(null)
+    try {
+      const file = await prepareSummaryWhatsAppFile(rows)
+      if (!file) {
+        setDailyExportError('Could not prepare the patient mapping PDF.')
+        return
+      }
+    } catch {
+      setWhatsAppFile(null)
+      setDailyExportError('Could not prepare the patient mapping PDF.')
+      return
+    }
+    const row = rows[0]
+    await openWhatsAppSend({
+      invoiceId: resolved.invoiceId,
+      phoneHint: row?.patientPhone,
+      patientId: row?.patientId || row?.patient,
+      source: 'summary',
+      voided: false,
+    })
+  }
+
   const openInvoiceWhatsApp = async () => {
     const invoiceId = resolveInvoiceId(invoiceRecordId)
     if (invoiceId == null || invoiceId === '' || invoiceAlreadyVoided) {
@@ -1647,9 +1995,10 @@ export default function ResourceBooking({ toolbarHost = null }) {
     })
   }
 
-  const dailyMonthEndPrintOptions = (invoice, row) => {
+  const dailyMonthEndPrintOptions = (invoice, rowOrRows) => {
     const data = invoice && typeof invoice === 'object' ? invoice : {}
-    const sourceLines = row ? [row] : []
+    const sourceLines = Array.isArray(rowOrRows) ? rowOrRows.filter(Boolean) : rowOrRows ? [rowOrRows] : []
+    const row = sourceLines[0] || null
     const lines = sourceLines.map((it, idx) => {
       const qty = Number(it.quantity ?? it.qty) || 0
       const rate = Number(it.unit_price ?? it.rate) || 0
@@ -1726,8 +2075,11 @@ export default function ResourceBooking({ toolbarHost = null }) {
         data.terms != null && data.terms !== ''
           ? plainText(data.terms)
           : pdfDraft.terms || 'Payment due on receipt.',
-      statusLabel: 'Selected mapping',
-      fileName: plainText(row?.resource_name || row?.itemName || 'selected-mapping'),
+      statusLabel: sourceLines.length === 1 ? 'Selected mapping' : 'Patient mappings',
+      fileName:
+        sourceLines.length === 1
+          ? plainText(row?.resource_name || row?.itemName || 'selected-mapping')
+          : plainText(row?.patientName || row?.patient_name || 'patient-mappings'),
     }
   }
 
@@ -1742,10 +2094,28 @@ export default function ResourceBooking({ toolbarHost = null }) {
         invoice = null
       }
     }
-    const options = dailyMonthEndPrintOptions(invoice, row)
+    const options = dailyMonthEndPrintOptions(invoice, [row])
     if (options.lines.length !== 1) return null
     const file = await buildMonthEndInvoicePdfFile(options)
     if (String(selectedDailyIdRef.current) === String(row.id)) setWhatsAppFile(file)
+    return file
+  }
+
+  const prepareSummaryWhatsAppFile = async (rows) => {
+    if (!rows?.length) return null
+    const invoiceId = resolveInvoiceId(rows[0]?.invoice)
+    let invoice = null
+    if (invoiceId != null && invoiceId !== '') {
+      try {
+        invoice = await getResourceInvoice(invoiceId)
+      } catch {
+        invoice = null
+      }
+    }
+    const options = dailyMonthEndPrintOptions(invoice, rows)
+    if (options.lines.length !== rows.length) return null
+    const file = await buildMonthEndInvoicePdfFile(options)
+    setWhatsAppFile(file)
     return file
   }
 
@@ -1753,7 +2123,6 @@ export default function ResourceBooking({ toolbarHost = null }) {
     if (whatsAppSource === 'invoice') {
       return buildMonthEndInvoicePdfFile(monthEndPrintOptions())
     }
-    const row = dailyRows.find((item) => String(item.id) === String(selectedDailyId))
     let invoice = null
     if (whatsAppInvoiceId != null && whatsAppInvoiceId !== '') {
       try {
@@ -1762,7 +2131,16 @@ export default function ResourceBooking({ toolbarHost = null }) {
         invoice = null
       }
     }
-    const options = dailyMonthEndPrintOptions(invoice, row)
+    if (whatsAppSource === 'summary') {
+      const rows = summaryPatientRows
+      const options = dailyMonthEndPrintOptions(invoice, rows)
+      if (!rows.length || options.lines.length !== rows.length) {
+        throw new Error('Open a patient, then share on WhatsApp.')
+      }
+      return buildMonthEndInvoicePdfFile(options)
+    }
+    const row = dailyRows.find((item) => String(item.id) === String(selectedDailyId))
+    const options = dailyMonthEndPrintOptions(invoice, row ? [row] : [])
     if (!row || options.lines.length !== 1) {
       throw new Error('Select one mapping row, then share on WhatsApp.')
     }
@@ -1795,6 +2173,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
         setSelectedDailyId(null)
         setWhatsAppFile(null)
       }
+      if (whatsAppSource === 'summary') setWhatsAppFile(null)
     } catch (err) {
       setWhatsAppError(friendlyCareResourcesError(err, 'Could not send the invoice on WhatsApp.'))
     } finally {
@@ -1927,20 +2306,135 @@ export default function ResourceBooking({ toolbarHost = null }) {
     }
   }
 
+  const renderSummaryHeader = (colId, detail) => {
+    const label = detail ? SUMMARY_DETAIL_LABEL[colId] || colId : SUMMARY_COLUMN_LABEL[colId] || colId
+    const numeric = detail ? SUMMARY_DETAIL_NUMERIC.has(colId) : SUMMARY_NUMERIC.has(colId)
+    const sort = detail ? summaryDetailSort : summaryListSort
+    const filters = detail ? summaryDetailFilters : summaryListFilters
+    const menuKey = `${detail ? 'detail' : 'list'}:${colId}`
+    const filterValue = filters[colId] || ''
+    const active = (sort.col === colId && Boolean(sort.dir)) || Boolean(String(filterValue).trim())
+    const setSort = detail ? setSummaryDetailSort : setSummaryListSort
+    const setFilters = detail ? setSummaryDetailFilters : setSummaryListFilters
+    return (
+      <th
+        key={colId}
+        draggable
+        onDragStart={(e) => {
+          setDragSummaryColId(colId)
+          e.dataTransfer.effectAllowed = 'move'
+        }}
+        onDragEnd={() => setDragSummaryColId(null)}
+        onDragOver={(e) => {
+          if (!dragSummaryColId || dragSummaryColId === colId) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          if (detail) setSummaryDetailOrder((prev) => reorderPlainColumns(prev, dragSummaryColId, colId))
+          else setSummaryListOrder((prev) => reorderPlainColumns(prev, dragSummaryColId, colId))
+          setDragSummaryColId(null)
+        }}
+        className={`whitespace-nowrap px-1.5 py-1.5 text-left font-semibold text-slate-800 cursor-grab active:cursor-grabbing ${
+          dragSummaryColId === colId ? 'bg-indigo-50' : ''
+        }`}
+      >
+        <span className="inline-flex items-center gap-1">
+          <span className="text-slate-400" aria-hidden>
+            ⋮
+          </span>
+          {label}
+          {sort.col === colId && sort.dir ? (
+            <span className="text-[10px] text-indigo-700" aria-hidden>
+              {sort.dir === 'asc' ? '↑' : '↓'}
+            </span>
+          ) : null}
+          <span className="relative" ref={summaryMenuCol === menuKey ? summaryMenuRef : undefined}>
+            <button
+              type="button"
+              draggable={false}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                setSummaryMenuCol((prev) => (prev === menuKey ? '' : menuKey))
+              }}
+              className={`inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-indigo-100 ${
+                active ? 'text-indigo-600' : 'text-slate-400'
+              }`}
+              aria-label={`Sort and filter ${label}`}
+              aria-expanded={summaryMenuCol === menuKey}
+            >
+              ▼
+            </button>
+            {summaryMenuCol === menuKey ? (
+              <div
+                className="absolute right-0 top-full z-50 mt-1 w-44 rounded-md border border-slate-200 bg-white p-2 shadow-lg"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={`block w-full rounded px-1.5 py-1 text-left text-[11px] hover:bg-slate-50 ${
+                    sort.col === colId && sort.dir === 'asc' ? 'font-semibold text-indigo-700' : 'text-slate-700'
+                  }`}
+                  onClick={() => setSort({ col: colId, dir: 'asc' })}
+                >
+                  {numeric ? 'Low to high' : 'A to Z'}
+                </button>
+                <button
+                  type="button"
+                  className={`block w-full rounded px-1.5 py-1 text-left text-[11px] hover:bg-slate-50 ${
+                    sort.col === colId && sort.dir === 'desc' ? 'font-semibold text-indigo-700' : 'text-slate-700'
+                  }`}
+                  onClick={() => setSort({ col: colId, dir: 'desc' })}
+                >
+                  {numeric ? 'High to low' : 'Z to A'}
+                </button>
+                <button
+                  type="button"
+                  className="block w-full rounded px-1.5 py-1 text-left text-[11px] text-slate-700 hover:bg-slate-50"
+                  onClick={() => setSort({ col: '', dir: '' })}
+                >
+                  Clear sort
+                </button>
+                <label className="mt-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Filter
+                  <input
+                    type="search"
+                    value={filterValue}
+                    onChange={(e) => setFilters((prev) => ({ ...prev, [colId]: e.target.value }))}
+                    placeholder="Contains"
+                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-base text-slate-800 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 sm:text-xs"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="mt-1 block w-full rounded px-1.5 py-1 text-left text-[11px] text-slate-700 hover:bg-slate-50"
+                  onClick={() => setFilters((prev) => ({ ...prev, [colId]: '' }))}
+                >
+                  Clear filter
+                </button>
+              </div>
+            ) : null}
+          </span>
+        </span>
+      </th>
+    )
+  }
+
   if (loading) return <LoadingState label="Loading resource booking…" />
   if (error) return <ErrorState message={error} onRetry={load} />
 
   const bookingToolbar = (
       <div className="flex w-full min-w-0 flex-col gap-1.5 @min-[54rem]:flex-row @min-[54rem]:flex-nowrap @min-[54rem]:items-center @min-[54rem]:gap-1">
         <div className="flex min-w-0 flex-nowrap items-center gap-1">
-        <div className="inline-flex shrink-0 flex-nowrap gap-1" role="tablist" aria-label="Resource booking views">
-          <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => {
-              setTab('daily')
-              setMonthEndCustom(false)
-              setMonthEndDetailed(false)
-              setWhatsAppFile(null)
-            }}>
+        <div className="inline-flex max-w-full shrink-0 flex-nowrap gap-1 overflow-x-auto" role="tablist" aria-label="Resource booking views">
+          <button type="button" role="tab" aria-selected={tab === 'summary'} className={tabBtn(tab === 'summary')} onClick={() => openDailyView('summary')}>
             Daily Summary
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'daily'} className={tabBtn(tab === 'daily')} onClick={() => openDailyView('daily')}>
+            Daily Detailed Info
           </button>
           <button
             type="button"
@@ -2044,7 +2538,27 @@ export default function ResourceBooking({ toolbarHost = null }) {
                 Excel
               </button>
             </>
-          ) : (
+          ) : tab === 'summary' ? (
+            <button
+              type="button"
+              onClick={openSummaryWhatsApp}
+              disabled={
+                mapsLoading ||
+                !summaryPatientKey ||
+                summaryPatientRows.length === 0 ||
+                whatsAppSending
+              }
+              className={`${toolbarAction} border border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`}
+              aria-label="Share this patient's mappings on WhatsApp"
+            >
+              {whatsAppSending && whatsAppSource === 'summary' ? (
+                <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+              ) : (
+                <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+              )}
+              WhatsApp
+            </button>
+          ) : tab === 'invoice' ? (
             <>
               <button
                 type="button"
@@ -2091,7 +2605,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                 Excel
               </button>
             </>
-          )}
+          ) : null}
         </div>
       </div>
   )
@@ -2099,7 +2613,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {toolbarHost ? createPortal(bookingToolbar, toolbarHost) : bookingToolbar}
-      {tab === 'daily' ? (
+      {tab === 'daily' || tab === 'summary' ? (
         <div className="flex flex-col gap-3 @min-[40rem]:flex-row @min-[40rem]:items-end @min-[40rem]:justify-between @min-[40rem]:gap-4">
           <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-wide text-teal-700">Billing · Patient resources</p>
@@ -2138,6 +2652,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                     setDailyExportError('')
                     setSelectedDailyId(null)
                     selectedDailyIdRef.current = null
+                    setSummaryPatientKey(null)
                     setWhatsAppFile(null)
                   }}
                   className={fieldClass}
@@ -2151,6 +2666,54 @@ export default function ResourceBooking({ toolbarHost = null }) {
                 <FiPlus className="h-4 w-4" aria-hidden />
                 Map resource
               </button>
+              {tab === 'summary' ? (
+              <div className="relative" ref={summaryChooserRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowSummaryColumnChooser((prev) => !prev)}
+                  className="inline-flex h-10 items-center rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  aria-expanded={showSummaryColumnChooser}
+                  aria-haspopup="dialog"
+                >
+                  Column Chooser
+                </button>
+                {showSummaryColumnChooser ? (
+                  <div
+                    className="absolute right-0 top-full z-50 mt-1 max-h-72 w-60 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
+                    role="dialog"
+                    aria-label="Column chooser"
+                  >
+                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Columns
+                    </p>
+                    <div className="space-y-0.5">
+                      {(summaryPatientKey ? summaryDetailOrder : summaryListOrder).map((colId) => (
+                        <label
+                          key={colId}
+                          className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-slate-700 hover:bg-slate-50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={
+                              summaryPatientKey
+                                ? summaryDetailVisibility[colId] !== false
+                                : summaryListVisibility[colId] !== false
+                            }
+                            onChange={() => toggleSummaryColumn(colId, Boolean(summaryPatientKey))}
+                          />
+                          <span>
+                            {summaryPatientKey
+                              ? SUMMARY_DETAIL_LABEL[colId] || colId
+                              : SUMMARY_COLUMN_LABEL[colId] || colId}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+              ) : null}
+              {tab === 'daily' ? (
               <div className="relative" ref={dailyChooserRef}>
                 <button
                   type="button"
@@ -2195,6 +2758,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                   </div>
                 ) : null}
               </div>
+              ) : null}
             </div>
         </div>
       ) : (
@@ -2209,7 +2773,210 @@ export default function ResourceBooking({ toolbarHost = null }) {
         <StatusBanner type={banner.type === 'success' ? 'success' : 'error'}>{banner.text}</StatusBanner>
       ) : null}
 
-      {tab === 'daily' ? (
+      {tab === 'summary' ? (
+        <div className="flex min-w-0 flex-col gap-3">
+          {dailyExportError ? (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
+              {dailyExportError}
+            </div>
+          ) : null}
+          {mapsLoading ? (
+            <div className="rounded-xl border border-slate-200 py-10 text-center text-sm text-slate-500">
+              <span className="inline-flex items-center gap-2">
+                <FiLoader className="h-4 w-4 animate-spin" aria-hidden />
+                Loading summary…
+              </span>
+            </div>
+          ) : summaryPatientKey && summaryPatientRows.length > 0 ? (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={closeSummaryPatient}
+                  className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  <FiArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                  Back to patients
+                </button>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-slate-900">
+                    {summaryPatient?.patientName || summaryPatientRows[0]?.patientName || 'Patient'}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {summaryPatientRows.length} mapping{summaryPatientRows.length === 1 ? '' : 's'} ·{' '}
+                    {moneyFixed(summaryPatient?.amount ?? summaryPatientRows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0))}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openSummaryWhatsApp}
+                  disabled={whatsAppSending}
+                  className={`${toolbarAction} ml-auto border border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`}
+                  aria-label="Share this patient's mappings on WhatsApp"
+                >
+                  {whatsAppSending && whatsAppSource === 'summary' ? (
+                    <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                  ) : (
+                    <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
+                  )}
+                  WhatsApp
+                </button>
+              </div>
+              {summaryDetailFiltersActive ? (
+                <button
+                  type="button"
+                  onClick={clearSummaryFilters}
+                  className="self-start rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  Clear filters
+                </button>
+              ) : null}
+              {visibleSummaryPatientRows.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 py-14 text-center text-sm text-slate-500">
+                  No mappings match these filters.
+                </div>
+              ) : (
+              <div
+                className={`min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white ${
+                  summaryMenuCol || showSummaryColumnChooser || visibleSummaryPatientRows.length <= 3 ? 'min-h-[12rem]' : ''
+                }`}
+              >
+                <table className="w-full min-w-max border-collapse text-[11px] text-slate-700">
+                  <thead className="bg-slate-100">
+                    <tr>{summaryDetailVisible.map((colId) => renderSummaryHeader(colId, true))}</tr>
+                  </thead>
+                  <tbody>
+                    {visibleSummaryPatientRows.map((row) => (
+                      <tr key={row.id} className="border-t border-slate-100">
+                        {summaryDetailVisible.map((colId) => (
+                          <td
+                            key={colId}
+                            className={`max-w-[14rem] truncate px-1.5 py-1.5 align-middle ${
+                              DAILY_MONEY_COLS.has(colId) || colId === 'quantity' ? 'text-right tabular-nums' : ''
+                            }`}
+                            title={dailyCellText(row, colId)}
+                          >
+                            {colId === 'invoice_status' && row.invoice_status ? (
+                              <span
+                                className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  String(row.invoice_status).toUpperCase() === 'DRAFT'
+                                    ? 'bg-amber-50 text-amber-800'
+                                    : String(row.invoice_status).toUpperCase() === 'ISSUED'
+                                      ? 'bg-emerald-50 text-emerald-800'
+                                      : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {row.invoice_status}
+                              </span>
+                            ) : (
+                              dailyCellDisplay(row, colId)
+                            )}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              )}
+              <p className="text-[10px] text-slate-500">
+                WhatsApp attaches a PDF of this patient’s line items for the date. Drag headers to reorder. Column Chooser toggles visibility.
+              </p>
+            </>
+          ) : dailySummaryRows.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 py-14 text-center text-sm text-slate-500">
+              {dailySearchParam ? 'No mappings match this search.' : 'No mappings for this date.'}
+            </div>
+          ) : (
+            <>
+              {summaryListFiltersActive ? (
+                <button
+                  type="button"
+                  onClick={clearSummaryFilters}
+                  className="self-start rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                >
+                  Clear filters
+                </button>
+              ) : null}
+              {visibleSummaryRows.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 py-14 text-center text-sm text-slate-500">
+                  No patients match these filters.
+                </div>
+              ) : (
+            <div
+              className={`min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white ${
+                summaryMenuCol || showSummaryColumnChooser || visibleSummaryRows.length <= 3 ? 'min-h-[12rem]' : ''
+              }`}
+            >
+              <table className="w-full min-w-max border-collapse text-[11px] text-slate-700">
+                <thead className="bg-slate-100">
+                  <tr>{summaryListVisible.map((colId) => renderSummaryHeader(colId, false))}</tr>
+                </thead>
+                <tbody>
+                  {visibleSummaryRows.map((row) => (
+                    <tr
+                      key={row.key}
+                      className="cursor-pointer border-t border-slate-100 hover:bg-slate-50"
+                      onClick={() => openSummaryPatient(row.key)}
+                    >
+                      {summaryListVisible.map((colId) => (
+                        <td
+                          key={colId}
+                          className={`px-2 py-1.5 ${SUMMARY_NUMERIC.has(colId) ? 'text-right tabular-nums' : ''}`}
+                        >
+                          {colId === 'patientName' ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                openSummaryPatient(row.key)
+                              }}
+                              className="max-w-[18rem] truncate text-left font-semibold text-indigo-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                            >
+                              {row.patientName}
+                            </button>
+                          ) : colId === 'amount' ? (
+                            moneyFixed(row.amount)
+                          ) : (
+                            row[colId]
+                          )}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-200 bg-slate-50 font-semibold">
+                    {summaryListVisible.map((colId, index) => (
+                      <td
+                        key={colId}
+                        className={`px-2 py-1.5 ${SUMMARY_NUMERIC.has(colId) ? 'text-right tabular-nums' : ''}`}
+                      >
+                        {colId === 'patientName' || (index === 0 && !summaryListVisible.includes('patientName'))
+                          ? 'Total'
+                          : colId === 'lines'
+                            ? visibleSummaryRows.reduce((sum, row) => sum + row.lines, 0)
+                            : colId === 'qty'
+                              ? visibleSummaryRows.reduce((sum, row) => sum + row.qty, 0)
+                              : colId === 'amount'
+                                ? moneyFixed(visibleSummaryRows.reduce((sum, row) => sum + row.amount, 0))
+                                : ''}
+                      </td>
+                    ))}
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+              )}
+            </>
+          )}
+          {!mapsLoading && !summaryPatientKey && visibleSummaryRows.length > 0 ? (
+            <p className="text-[10px] text-slate-500">
+              {visibleSummaryRows.length} patient{visibleSummaryRows.length === 1 ? '' : 's'} · click a patient to see that day’s line items · drag headers to reorder
+            </p>
+          ) : null}
+        </div>
+      ) : tab === 'daily' ? (
         <div className={`flex min-w-0 flex-col gap-3 ${selectedDailyRow ? 'pb-20' : ''}`}>
           {dailyExportError ? (
             <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" role="alert">
@@ -3232,7 +3999,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
             <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
               <li>• Download the template first and keep its column headers</li>
               <li>• Resource / Variant IDs must be integer catalog PKs (not Wix UUIDs)</li>
-              <li>• Imported rows appear in Daily Summary after a successful upload</li>
+              <li>• Imported rows appear in Daily Detailed Info after a successful upload</li>
             </ul>
           </div>
           <button
@@ -3515,11 +4282,17 @@ export default function ResourceBooking({ toolbarHost = null }) {
         description={
           whatsAppSource === 'invoice'
             ? 'The cumulative month-end invoice PDF is attached and sent to this mobile number.'
-            : `A PDF of the selected mapping${
-                selectedDailyRow
-                  ? ` (${selectedDailyRow.resource_name || selectedDailyRow.itemName || 'item'}, ${moneyFixed(selectedDailyRow.amount)})`
-                  : ''
-              } is attached and sent to this mobile number.`
+            : whatsAppSource === 'summary'
+              ? `A PDF of ${summaryPatientRows.length} line item${summaryPatientRows.length === 1 ? '' : 's'}${
+                  summaryPatient?.patientName ? ` for ${summaryPatient.patientName}` : ''
+                }${
+                  summaryPatient ? `, ${moneyFixed(summaryPatient.amount)}` : ''
+                } is attached and sent to this mobile number.`
+              : `A PDF of the selected mapping${
+                  selectedDailyRow
+                    ? ` (${selectedDailyRow.resource_name || selectedDailyRow.itemName || 'item'}, ${moneyFixed(selectedDailyRow.amount)})`
+                    : ''
+                } is attached and sent to this mobile number.`
         }
         labelledBy="rb-whatsapp-title"
         footer={
@@ -3563,7 +4336,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
             10-digit Indian number, with or without +91.
             {whatsAppFile?.name ? ` Attached PDF: ${whatsAppFile.name}` : ' Preparing invoice PDF…'}
           </p>
-          {whatsAppSource === 'daily' && whatsAppFile ? (
+          {(whatsAppSource === 'daily' || whatsAppSource === 'summary') && whatsAppFile ? (
             <button
               type="button"
               className="text-xs font-semibold text-indigo-700 underline-offset-2 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
