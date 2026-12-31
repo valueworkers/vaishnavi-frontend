@@ -186,18 +186,29 @@ function waitForImages(doc) {
   )
 }
 
+const LOGO_MAX_PX = 160
+const SEND_PDF_BYTES = 900 * 1024
+
+async function shrinkLogo(blob) {
+  const bitmap = await createImageBitmap(blob)
+  const scale = Math.min(1, LOGO_MAX_PX / Math.max(bitmap.width, bitmap.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  bitmap.close()
+  return canvas.toDataURL('image/jpeg', 0.72)
+}
+
 async function inlineLogo(logoUrl) {
-  if (!logoUrl || String(logoUrl).startsWith('data:')) return logoUrl
+  if (!logoUrl) return ''
   try {
     const response = await fetch(logoUrl)
     if (!response.ok) return logoUrl
-    const blob = await response.blob()
-    return await new Promise((resolve) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : logoUrl)
-      reader.onerror = () => resolve(logoUrl)
-      reader.readAsDataURL(blob)
-    })
+    return await shrinkLogo(await response.blob())
   } catch {
     return logoUrl
   }
@@ -238,20 +249,24 @@ export async function buildMonthEndInvoicePdfFile(options = {}) {
     const contentHeight = Math.max(A4_CSS_HEIGHT, Math.ceil(sheet.scrollHeight || 0))
     iframe.style.height = `${contentHeight}px`
 
-    const pdfDoc = await generatePDF(() => sheet, {
-      method: 'build',
-      resolution: 2,
-      page: { margin: 12, format: 'a4', orientation: 'portrait' },
-      canvas: { useCORS: true, logging: false, mimeType: 'image/jpeg', qualityRatio: 0.92 },
-      overrides: {
-        canvas: {
-          backgroundColor: '#ffffff',
-          windowWidth: A4_CSS_WIDTH,
+    const capture = async (resolution, qualityRatio) => {
+      const pdfDoc = await generatePDF(() => sheet, {
+        method: 'build',
+        resolution,
+        page: { margin: 12, format: 'a4', orientation: 'portrait' },
+        canvas: { useCORS: true, logging: false, mimeType: 'image/jpeg', qualityRatio },
+        overrides: {
+          canvas: {
+            backgroundColor: '#ffffff',
+            windowWidth: A4_CSS_WIDTH,
+          },
         },
-      },
-    })
-    if (!pdfDoc) throw new Error('Could not create the invoice PDF.')
-    const bytes = new Uint8Array(pdfDoc.output('arraybuffer'))
+      })
+      if (!pdfDoc) throw new Error('Could not create the invoice PDF.')
+      return new Uint8Array(pdfDoc.output('arraybuffer'))
+    }
+    let bytes = await capture(1.25, 0.62)
+    if (bytes.byteLength > SEND_PDF_BYTES) bytes = await capture(1, 0.48)
     if (bytes.byteLength > MAX_PDF_BYTES) {
       throw new Error('Invoice PDF is larger than 15 MB.')
     }

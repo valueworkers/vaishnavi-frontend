@@ -198,6 +198,7 @@ function normalizeMapping(m) {
 }
 
 function friendly(err, fallback) {
+  if (err?.response?.status === 413) return 'The invoice PDF is too large to send.'
   const data = err?.response?.data
   const rowErrors = Array.isArray(data?.errors)
     ? data.errors
