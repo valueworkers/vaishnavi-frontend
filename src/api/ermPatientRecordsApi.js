@@ -335,7 +335,8 @@ export function mapPatientDocumentFromApi(row) {
     id: row?.id,
     patient: row?.patient,
     patientName,
-    title: String(row?.title || '').trim() || 'Document',
+    title: String(row?.name || row?.title || '').trim() || 'Document',
+    documentType: String(row?.document_type || row?.documentType || '').trim(),
     fileUrl,
     uploadedBy: row?.uploaded_by,
     uploadedByName: String(row?.uploaded_by_name || '').trim(),
@@ -368,10 +369,35 @@ export function formatPatientDocumentUploadError(error) {
   }
   const data = error?.response?.data;
   if (typeof data === 'string' && data.trim()) return data.trim();
-  if (data?.detail) return String(data.detail);
+  if (data?.detail) {
+    const detail = String(data.detail);
+    if (/unsupported media type/i.test(detail)) return 'Could not save this document. Try again.';
+    return detail;
+  }
   if (data?.message) return String(data.message);
   if (error?.message) return error.message;
   return 'Could not upload document.';
+}
+
+/** GET /api/billing/patient-documents/{patientDocumentId}/ */
+export async function fetchPatientDocument(documentId) {
+  const base = getBase();
+  if (!base) throw new Error('Set VITE_BASEURL_CARE to load this document.');
+  const docId = String(documentId ?? '').trim();
+  if (!docId) throw new Error('Document is required.');
+  const url = `${base}/api/billing/patient-documents/${encodeURIComponent(docId)}/`;
+  try {
+    const res = await axios.get(url, { headers: authHeaders() });
+    const row = res.data?.id != null ? res.data : res.data?.data ?? res.data;
+    if (!row || row.id == null) throw new Error('Could not load this document.');
+    return mapPatientDocumentFromApi(row);
+  } catch (error) {
+    if (error?.message === 'Could not load this document.' || error?.message === 'Document is required.') throw error;
+    const status = error?.response?.status;
+    if (status === 401 || status === 403) throw new Error('You do not have permission to open this document.');
+    if (status === 404) throw new Error('This document was not found.');
+    throw new Error('Could not load this document. Try again.');
+  }
 }
 
 export async function fetchPatientDocuments(
@@ -511,22 +537,20 @@ export async function createPatientDocument(patientPk, { title, remarks = '', fi
   return mapPatientDocumentFromApi(row);
 }
 
-/** PATCH /api/billing/patients/{patient_id}/documents/{document_id}/ — multipart: title, remarks, files (optional) */
+/** PATCH /api/billing/patient-documents/{recordId}/ — title, remarks, files when replacing attachments */
 export async function updatePatientDocument(
   patientPk,
   documentId,
-  { title, remarks, files, file } = {}
+  { title, name, remarks, files, file } = {}
 ) {
   const base = getBase();
   if (!base) throw new Error('Set VITE_BASEURL_CARE to update patient documents.');
-  const patientId = String(patientPk ?? '').trim();
   const docId = String(documentId ?? '').trim();
-  if (!patientId || !docId) throw new Error('Patient and document are required.');
+  if (!docId) throw new Error('Document is required.');
 
-  const trimmedTitle = title !== undefined ? String(title || '').trim() : undefined;
-  if (trimmedTitle !== undefined && !trimmedTitle) {
-    throw new Error('Document title is required.');
-  }
+  const trimmedTitle = String(title ?? name ?? '').trim();
+  if (!trimmedTitle) throw new Error('Document title is required.');
+  const trimmedRemarks = remarks !== undefined ? String(remarks || '').trim() : undefined;
 
   const fileList = [];
   if (Array.isArray(files)) {
@@ -537,9 +561,9 @@ export async function updatePatientDocument(
     fileList.push(file);
   }
 
-  const formData = new FormData();
-  if (trimmedTitle !== undefined) formData.append('title', trimmedTitle);
-  if (remarks !== undefined) formData.append('remarks', String(remarks || '').trim());
+  const url = `${base}/api/billing/patient-documents/${encodeURIComponent(docId)}/`;
+  const token = getToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (fileList.length) {
     const fileBytes = fileList.reduce((sum, f) => sum + (f?.size || 0), 0);
     if (fileBytes > PATIENT_DOCUMENT_MAX_UPLOAD_BYTES) {
@@ -547,12 +571,15 @@ export async function updatePatientDocument(
       err.code = 'UPLOAD_TOO_LARGE';
       throw err;
     }
-    for (const f of fileList) formData.append('files', f);
   }
+  const formData = new FormData();
+  const patientId = String(patientPk ?? '').trim();
+  if (patientId) formData.append('patient', patientId);
+  formData.append('title', trimmedTitle);
+  formData.append('name', trimmedTitle);
+  if (trimmedRemarks !== undefined) formData.append('remarks', trimmedRemarks);
+  for (const f of fileList) formData.append('files', f);
 
-  const url = `${base}/api/billing/patients/${encodeURIComponent(patientId)}/documents/${encodeURIComponent(docId)}/`;
-  const token = getToken();
-  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   let res;
   try {
     res = await axios.patch(url, formData, { headers });

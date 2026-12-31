@@ -5,6 +5,7 @@ import {
   createPatientDocument,
   deletePatientDocumentFromApi,
   updatePatientDocument,
+  fetchPatientDocument,
   fetchPatientDocuments,
   formatPatientDocumentUploadError,
   PATIENT_DOCUMENT_MAX_UPLOAD_BYTES,
@@ -581,6 +582,7 @@ const ERMPatientDocuments = ({
   const [deletingDocId, setDeletingDocId] = useState(null);
   const [pendingDeleteDoc, setPendingDeleteDoc] = useState(null);
   const [editDoc, setEditDoc] = useState(null);
+  const [loadingEditId, setLoadingEditId] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [editRemarks, setEditRemarks] = useState('');
   const [editEntries, setEditEntries] = useState([]);
@@ -727,16 +729,30 @@ const ERMPatientDocuments = ({
     editEntriesRef.current = [];
   }, [savingEdit, compressingEdit]);
 
-  const openEditModal = (doc) => {
-    if (!doc?.id) return;
+  const openEditModal = async (doc) => {
+    if (!doc?.id || loadingEditId) return;
     setViewDoc(null);
     setPendingDeleteDoc(null);
-    setEditDoc(doc);
-    setEditTitle(doc.title || '');
-    setEditRemarks(doc.remarks || '');
-    setEditEntries([]);
-    setEditStatusMessage('');
-    editEntriesRef.current = [];
+    setLoadingEditId(String(doc.id));
+    try {
+      const full = await fetchPatientDocument(doc.id);
+      const next = {
+        ...doc,
+        ...full,
+        patient: full.patient ?? doc.patient,
+        patientName: full.patientName || doc.patientName,
+      };
+      setEditDoc(next);
+      setEditTitle(next.title || '');
+      setEditRemarks(next.remarks || '');
+      setEditEntries([]);
+      setEditStatusMessage('');
+      editEntriesRef.current = [];
+    } catch (e) {
+      showUploadError(e?.message || 'Could not load this document. Try again.');
+    } finally {
+      setLoadingEditId(null);
+    }
   };
 
   useEffect(() => {
@@ -1385,6 +1401,7 @@ const ERMPatientDocuments = ({
                 `${doc.patientName || 'Patient'}${doc.patient != null ? ` · ID ${doc.patient}` : ''}`
               );
             }
+            if (doc.documentType) metaBits.push(doc.documentType);
             if (doc.remarks) metaBits.push(doc.remarks);
             if (doc.uploadedByName) metaBits.push(`by ${doc.uploadedByName}`);
             if (doc.createdAt) metaBits.push(formatWhen(doc.createdAt));
@@ -1452,10 +1469,11 @@ const ERMPatientDocuments = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => openEditModal(doc)}
-                      className="text-xs font-semibold text-indigo-700 hover:underline"
+                      disabled={loadingEditId === String(doc.id)}
+                      onClick={() => void openEditModal(doc)}
+                      className="text-xs font-semibold text-indigo-700 hover:underline disabled:opacity-50"
                     >
-                      Edit
+                      {loadingEditId === String(doc.id) ? 'Loading…' : 'Edit'}
                     </button>
                     <button
                       type="button"
@@ -1659,6 +1677,12 @@ const ERMPatientDocuments = ({
                   Edit document
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 truncate">{editDoc.title}</p>
+                {editDoc.patientName || editDoc.patient ? (
+                  <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                    {editDoc.patientName || 'Patient'}
+                    {editDoc.patient != null ? ` · ID ${editDoc.patient}` : ''}
+                  </p>
+                ) : null}
               </div>
               <div className="px-4 py-3 space-y-3">
                 <label className="block text-xs">
@@ -1668,7 +1692,7 @@ const ERMPatientDocuments = ({
                     type="text"
                     value={editTitle}
                     onChange={(e) => setEditTitle(e.target.value)}
-                    className="mt-0.5 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="mt-0.5 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-base focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 sm:text-sm"
                   />
                 </label>
                 <label className="block text-xs">
@@ -1678,7 +1702,7 @@ const ERMPatientDocuments = ({
                     value={editRemarks}
                     onChange={(e) => setEditRemarks(e.target.value)}
                     placeholder="Optional"
-                    className="mt-0.5 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="mt-0.5 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-base focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 sm:text-sm"
                   />
                 </label>
                 <div>
@@ -1694,6 +1718,15 @@ const ERMPatientDocuments = ({
                   <p className="text-[10px] text-slate-500 mt-0.5">
                     Leave empty to keep existing files. New files are compressed before upload.
                   </p>
+                  {getDocPages(editDoc).length > 0 ? (
+                    <ul className="mt-1.5 max-h-28 overflow-y-auto rounded-md border border-slate-200 bg-slate-50 px-2 py-1">
+                      {getDocPages(editDoc).map((page, i) => (
+                        <li key={page.id || `${editDoc.id}-${i}`} className="truncate text-[11px] text-slate-600">
+                          {pageLabel(i)} · {page.fileName || 'File'}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                   {(compressingEdit || editStatusMessage) && (
                     <p className="text-[10px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">
                       {editStatusMessage || 'Compressing files…'}
