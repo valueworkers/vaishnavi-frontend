@@ -12,6 +12,7 @@ function listFrom(payload) {
   if (Array.isArray(payload)) return payload
   if (Array.isArray(payload?.results)) return payload.results
   if (Array.isArray(payload?.data)) return payload.data
+  if (Array.isArray(payload?.data?.results)) return payload.data.results
   if (Array.isArray(payload?.resources)) return payload.resources
   return []
 }
@@ -41,25 +42,35 @@ function money2(value) {
 
 function variantLabel(v) {
   if (!v) return ''
-  if (v.label) return String(v.label)
-  if (v.specification) return String(v.specification)
+  const direct = String(v.label || '').trim()
+  if (direct && direct.toLowerCase() !== 'default') return direct
+  if (v.specification && String(v.specification).trim().toLowerCase() !== 'default') {
+    return String(v.specification).trim()
+  }
   const ov = v.option_values
   if (ov && typeof ov === 'object' && !Array.isArray(ov)) {
-    const type = ov.Type || ov.type
+    const type = ov.Type || ov.type || ov.Size || ov.size
     const qty = ov.Quantity || ov.quantity
-    if (type || qty) return [type, qty].filter(Boolean).join(' / ')
-    return Object.entries(ov)
+    if (type || qty) {
+      const text = [type, qty].filter(Boolean).join(' / ')
+      if (text.toLowerCase() !== 'default') return text
+    }
+    const fromOptions = Object.entries(ov)
       .filter(([k, val]) => val && !/^wix/i.test(k))
       .map(([, val]) => val)
       .join(' / ')
+    if (fromOptions && fromOptions.toLowerCase() !== 'default') return fromOptions
   }
   if (Array.isArray(v.choices)) {
-    return v.choices
+    const fromChoices = v.choices
       .map((c) => c.choiceName || c.choice_name || c.name)
       .filter(Boolean)
       .join(' / ')
+    if (fromChoices) return fromChoices
   }
-  return v.name || `Variant ${v.id || ''}`
+  const named = String(v.name || '').trim()
+  if (named && named.toLowerCase() !== 'default') return named
+  return direct || named || `Variant ${v.id || ''}`
 }
 
 function normalizeVariant(v) {
@@ -512,10 +523,17 @@ export async function deleteCatalogPhoto(photoId) {
 }
 
 export async function listCatalogResourcesDropdown() {
-  const { data } = await axios.get(`${base()}/api/catalog/resources/dropdown/`, {
-    headers: authHeaders(),
-  })
-  return listFrom(data).map(normalizeResource)
+  try {
+    const { data } = await axios.get(`${base()}/api/catalog/resources/dropdown/`, {
+      headers: authHeaders(),
+    })
+    const rows = listFrom(data).map(normalizeResource).filter(Boolean)
+    if (rows.length) return rows
+  } catch {
+    // Dropdown can fail while the paginated catalog list still works.
+  }
+  const rows = await listAllCatalogResources()
+  return rows.filter((row) => row.isActive !== false)
 }
 
 export async function listResourceVariants(resourceId, { page = 1, pageSize = 100 } = {}) {

@@ -480,17 +480,23 @@ function resourceOptionLabel(r) {
 }
 
 function variantChoiceLabel(v) {
-  if (v?.label) return v.label
-  const fromOptions =
-    v?.option_values && typeof v.option_values === 'object'
-      ? Object.values(v.option_values).filter(Boolean).join(' / ')
-      : ''
-  if (fromOptions) return fromOptions
-  return (
-    (v?.choices || []).map((c) => c.choiceName || c.optionName).filter(Boolean).join(' / ') ||
-    (v?.choices || []).map((c) => `${c.optionName}: ${c.choiceName}`).join(' · ') ||
-    'Default'
-  )
+  const choiceText = (v?.choices || [])
+    .map((c) => (c.optionName && c.choiceName ? `${c.optionName}: ${c.choiceName}` : c.choiceName || c.optionName))
+    .filter(Boolean)
+    .join(' · ')
+  if (choiceText) return choiceText
+  const ov = v?.option_values && typeof v.option_values === 'object' && !Array.isArray(v.option_values) ? v.option_values : null
+  const fromOptions = ov
+    ? Object.entries(ov)
+        .filter(([key, val]) => val && !/^wix/i.test(key))
+        .map(([, val]) => String(val).trim())
+        .filter(Boolean)
+        .join(' / ')
+    : ''
+  if (fromOptions && fromOptions.toLowerCase() !== 'default') return fromOptions
+  const named = String(v?.label || v?.name || v?.specification || '').trim()
+  if (named && named.toLowerCase() !== 'default') return named
+  return fromOptions || named || 'Default'
 }
 
 const tabBtn = (active) =>
@@ -1574,12 +1580,33 @@ export default function ResourceBooking({ toolbarHost = null }) {
       return
     }
     const status = String(row.invoice_status || '').toUpperCase()
+    const invoiceId = resolveInvoiceId(row.invoice)
+    if (invoiceId == null || invoiceId === '') {
+      setDailyExportError('Issue the month-end invoice first, then send it on WhatsApp.')
+      return
+    }
+    if (status === 'VOID' || status === 'VOIDED' || status === 'CANCELLED') {
+      setDailyExportError('This invoice is voided and cannot be sent on WhatsApp.')
+      return
+    }
+    setWhatsAppFile(null)
+    try {
+      const file = await prepareDailyWhatsAppFile(row)
+      if (!file) {
+        setDailyExportError('Could not prepare the selected mapping PDF.')
+        return
+      }
+    } catch {
+      setWhatsAppFile(null)
+      setDailyExportError('Could not prepare the selected mapping PDF.')
+      return
+    }
     await openWhatsAppSend({
-      invoiceId: resolveInvoiceId(row.invoice),
+      invoiceId,
       phoneHint: row.patientPhone,
       patientId: row.patientId || row.patient,
       source: 'daily',
-      voided: status === 'VOID' || status === 'VOIDED' || status === 'CANCELLED',
+      voided: false,
     })
   }
 
@@ -1622,10 +1649,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
 
   const dailyMonthEndPrintOptions = (invoice, row) => {
     const data = invoice && typeof invoice === 'object' ? invoice : {}
-    const rawItems = [data.items, data.invoice_items, data.lines].find(
-      (list) => Array.isArray(list) && list.length
-    )
-    const sourceLines = rawItems || (row ? [row] : [])
+    const sourceLines = row ? [row] : []
     const lines = sourceLines.map((it, idx) => {
       const qty = Number(it.quantity ?? it.qty) || 0
       const rate = Number(it.unit_price ?? it.rate) || 0
@@ -1648,20 +1672,14 @@ export default function ResourceBooking({ toolbarHost = null }) {
         unit_price: rate,
         rate,
         gst_rate: Number(it.gst_rate ?? it.gstRate) || 0,
-        taxable_value: Number(it.taxable_value) || 0,
+        taxable_value: Number(it.taxable_value) || amount,
         amount,
       }
     })
     const sum = (key) => lines.reduce((total, line) => total + (Number(line[key]) || 0), 0)
-    const totalAmount =
-      data.total_amount != null
-        ? Number(data.total_amount) || 0
-        : data.total != null
-          ? Number(data.total) || 0
-          : sum('amount')
-    const periodStart = plainText(data.billing_period?.period_start || data.period_start || '').slice(0, 10)
-    const periodEnd = plainText(data.billing_period?.period_end || data.period_end || '').slice(0, 10)
-    const billingMonth = (periodStart || plainText(row?.date || data.issue_date || '')).slice(0, 7)
+    const totalAmount = sum('amount')
+    const lineDate = plainText(row?.date || '').slice(0, 10)
+    const billingMonth = (lineDate || plainText(data.issue_date || '')).slice(0, 7)
     const code = plainText(row?.patientCode || data.patient_code || data.patient || '')
     const fallbackNumber = billingMonth
       ? `RESINV-${billingMonth}-${code || 'invoice'}`
@@ -1676,16 +1694,16 @@ export default function ResourceBooking({ toolbarHost = null }) {
       },
       invoice: {
         number: plainText(data.invoice_number || row?.invoice_number || fallbackNumber),
-        date: plainText(data.issue_date || (billingMonth ? monthEndDate(billingMonth) : row?.date || '')).slice(0, 10),
-        due: plainText(data.due_date || (billingMonth ? monthEndDate(billingMonth) : '')).slice(0, 10),
+        date: plainText(data.issue_date || lineDate || (billingMonth ? monthEndDate(billingMonth) : '')).slice(0, 10),
+        due: plainText(data.due_date || lineDate || (billingMonth ? monthEndDate(billingMonth) : '')).slice(0, 10),
         status: plainText(data.status || row?.invoice_status || ''),
-        period: periodStart && periodEnd ? `${periodStart} → ${periodEnd}` : plainText(billingMonth),
+        period: lineDate || billingMonth,
       },
       billTo: {
         name: plainText(data.patient_name || data.customer_name || row?.patient_name || row?.patientName || ''),
         code,
         email: plainText(data.buyer_email || ''),
-        address: plainText(data.address || ''),
+        address: plainText(data.address || row?.address || ''),
         state: plainText(data.state || ''),
         state_code: plainText(data.state_code || ''),
         gstin: plainText(data.gstin || ''),
@@ -1693,15 +1711,14 @@ export default function ResourceBooking({ toolbarHost = null }) {
       lines,
       columns: RESOURCE_INVOICE_PRINT_COLUMNS,
       totals: {
-        subtotal: data.subtotal ?? sum('taxable_value'),
-        taxable_amount: data.taxable_amount ?? sum('taxable_value'),
-        cgst_amount: data.cgst_amount ?? sum('cgst_amount'),
-        sgst_amount: data.sgst_amount ?? sum('sgst_amount'),
-        igst_amount: data.igst_amount ?? sum('igst_amount'),
-        tax_amount: data.tax_amount ?? sum('cgst_amount') + sum('sgst_amount') + sum('igst_amount'),
-        paid_amount: data.paid_amount ?? 0,
-        remaining_amount:
-          data.remaining_amount ?? totalAmount - (Number(data.paid_amount) || 0),
+        subtotal: sum('taxable_value'),
+        taxable_amount: sum('taxable_value'),
+        cgst_amount: sum('cgst_amount'),
+        sgst_amount: sum('sgst_amount'),
+        igst_amount: sum('igst_amount'),
+        tax_amount: sum('cgst_amount') + sum('sgst_amount') + sum('igst_amount'),
+        paid_amount: 0,
+        remaining_amount: totalAmount,
         total_amount: totalAmount,
       },
       notes: data.notes != null && data.notes !== '' ? plainText(data.notes) : pdfDraft.notes,
@@ -1709,7 +1726,8 @@ export default function ResourceBooking({ toolbarHost = null }) {
         data.terms != null && data.terms !== ''
           ? plainText(data.terms)
           : pdfDraft.terms || 'Payment due on receipt.',
-      statusLabel: 'Resource booking invoice',
+      statusLabel: 'Selected mapping',
+      fileName: plainText(row?.resource_name || row?.itemName || 'selected-mapping'),
     }
   }
 
@@ -1724,7 +1742,9 @@ export default function ResourceBooking({ toolbarHost = null }) {
         invoice = null
       }
     }
-    const file = await buildMonthEndInvoicePdfFile(dailyMonthEndPrintOptions(invoice, row))
+    const options = dailyMonthEndPrintOptions(invoice, row)
+    if (options.lines.length !== 1) return null
+    const file = await buildMonthEndInvoicePdfFile(options)
     if (String(selectedDailyIdRef.current) === String(row.id)) setWhatsAppFile(file)
     return file
   }
@@ -1742,7 +1762,11 @@ export default function ResourceBooking({ toolbarHost = null }) {
         invoice = null
       }
     }
-    return buildMonthEndInvoicePdfFile(dailyMonthEndPrintOptions(invoice, row))
+    const options = dailyMonthEndPrintOptions(invoice, row)
+    if (!row || options.lines.length !== 1) {
+      throw new Error('Select one mapping row, then share on WhatsApp.')
+    }
+    return buildMonthEndInvoicePdfFile(options)
   }
 
   const submitWhatsApp = async () => {
@@ -1758,7 +1782,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
     setWhatsAppSending(true)
     setWhatsAppError('')
     try {
-      const file = whatsAppFile || (await buildWhatsAppPdf())
+      const file = await buildWhatsAppPdf()
       setWhatsAppFile(file)
       const result = await sendResourceInvoiceWhatsApp(whatsAppInvoiceId, { phone, file })
       const sentTo = result?.phone || phone
@@ -1914,6 +1938,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
               setTab('daily')
               setMonthEndCustom(false)
               setMonthEndDetailed(false)
+              setWhatsAppFile(null)
             }}>
             Daily Summary
           </button>
@@ -1928,6 +1953,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                 setMonthEndDetailed(true)
               }
               setTab('invoice')
+              setWhatsAppFile(null)
             }}
           >
             Month End Summary
@@ -3027,8 +3053,7 @@ export default function ResourceBooking({ toolbarHost = null }) {
                       >
                         <option value="">Select variant</option>
                         {variants.map((v, i) => {
-                          const label =
-                            (v.choices || []).map((c) => `${c.optionName}: ${c.choiceName}`).join(' · ') || 'Default'
+                          const label = variantChoiceLabel(v)
                           return (
                             <option key={v.id || i} value={v.id || String(i)}>
                               {label}
@@ -3490,7 +3515,11 @@ export default function ResourceBooking({ toolbarHost = null }) {
         description={
           whatsAppSource === 'invoice'
             ? 'The cumulative month-end invoice PDF is attached and sent to this mobile number.'
-            : 'A PDF of the selected mapping is attached and sent to this mobile number.'
+            : `A PDF of the selected mapping${
+                selectedDailyRow
+                  ? ` (${selectedDailyRow.resource_name || selectedDailyRow.itemName || 'item'}, ${moneyFixed(selectedDailyRow.amount)})`
+                  : ''
+              } is attached and sent to this mobile number.`
         }
         labelledBy="rb-whatsapp-title"
         footer={
@@ -3534,6 +3563,18 @@ export default function ResourceBooking({ toolbarHost = null }) {
             10-digit Indian number, with or without +91.
             {whatsAppFile?.name ? ` Attached PDF: ${whatsAppFile.name}` : ' Preparing invoice PDF…'}
           </p>
+          {whatsAppSource === 'daily' && whatsAppFile ? (
+            <button
+              type="button"
+              className="text-xs font-semibold text-indigo-700 underline-offset-2 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              onClick={() => {
+                const url = URL.createObjectURL(whatsAppFile)
+                window.open(url, '_blank', 'noopener,noreferrer')
+              }}
+            >
+              View PDF
+            </button>
+          ) : null}
           {whatsAppError ? (
             <div
               id="rb-whatsapp-error"

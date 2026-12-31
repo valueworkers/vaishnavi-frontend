@@ -270,7 +270,7 @@ export async function buildMonthEndInvoicePdfFile(options = {}) {
     if (bytes.byteLength > MAX_PDF_BYTES) {
       throw new Error('Invoice PDF is larger than 15 MB.')
     }
-    const invoiceNumber = options.invoice?.number || 'invoice'
+    const invoiceNumber = options.fileName || options.invoice?.number || 'invoice'
     const safeName = pdfSafe(invoiceNumber).replace(/[^\w.-]+/g, '_') || 'invoice'
     return new File([bytes], `${safeName}.pdf`, { type: 'application/pdf' })
   } finally {
