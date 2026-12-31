@@ -2336,11 +2336,11 @@ export default function ResourceBooking({ toolbarHost = null }) {
           else setSummaryListOrder((prev) => reorderPlainColumns(prev, dragSummaryColId, colId))
           setDragSummaryColId(null)
         }}
-        className={`whitespace-nowrap px-1.5 py-1.5 text-left font-semibold text-slate-800 cursor-grab active:cursor-grabbing ${
-          dragSummaryColId === colId ? 'bg-indigo-50' : ''
-        }`}
+        className={`whitespace-nowrap px-2 py-1.5 font-semibold text-slate-800 cursor-grab active:cursor-grabbing ${
+          numeric ? 'text-right' : 'text-left'
+        } ${dragSummaryColId === colId ? 'bg-indigo-50' : ''}`}
       >
-        <span className="inline-flex items-center gap-1">
+        <span className={`inline-flex items-center gap-1 ${numeric ? 'w-full justify-end' : ''}`}>
           <span className="text-slate-400" aria-hidden>
             ⋮
           </span>
