@@ -7,6 +7,7 @@ import {
   updatePatientDocument,
   fetchPatientDocument,
   fetchPatientDocuments,
+  removePatientDocumentFile,
   formatPatientDocumentUploadError,
   PATIENT_DOCUMENT_MAX_UPLOAD_BYTES,
   PATIENT_DOCUMENT_MAX_UPLOAD_MB,
@@ -445,13 +446,22 @@ const PendingFileRow = ({ file, index, onRemove, originalSize, compressed }) => 
   );
 };
 
-const DocumentViewModal = ({ doc, onClose }) => {
+const DocumentViewModal = ({ doc, onClose, initialIndex = 0 }) => {
   const pages = useMemo(() => getDocPages(doc), [doc]);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(initialIndex);
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [doc?.id]);
+    const next = Math.min(Math.max(0, Number(initialIndex) || 0), Math.max(0, pages.length - 1));
+    setActiveIndex(next);
+  }, [doc?.id, initialIndex, pages.length]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   if (!pages.length) return null;
 
@@ -461,7 +471,7 @@ const DocumentViewModal = ({ doc, onClose }) => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-black/85 p-2 sm:p-4"
+      className="fixed inset-0 z-[100000] flex flex-col bg-black/85 p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`View ${doc.title}`}
@@ -579,8 +589,11 @@ const ERMPatientDocuments = ({
   const [localError, setLocalError] = useState('');
   const [uploadErrorModal, setUploadErrorModal] = useState({ open: false, message: '' });
   const [viewDoc, setViewDoc] = useState(null);
+  const [viewStartIndex, setViewStartIndex] = useState(0);
   const [deletingDocId, setDeletingDocId] = useState(null);
   const [pendingDeleteDoc, setPendingDeleteDoc] = useState(null);
+  const [pendingRemoveFile, setPendingRemoveFile] = useState(null);
+  const [removingFileKey, setRemovingFileKey] = useState(null);
   const [editDoc, setEditDoc] = useState(null);
   const [loadingEditId, setLoadingEditId] = useState(null);
   const [editTitle, setEditTitle] = useState('');
@@ -670,6 +683,8 @@ const ERMPatientDocuments = ({
     setUploadStatusMessage('');
     setViewDoc(null);
     setPendingDeleteDoc(null);
+    setPendingRemoveFile(null);
+    setRemovingFileKey(null);
     setDeletingDocId(null);
     setEditDoc(null);
     setEditTitle('');
@@ -707,17 +722,32 @@ const ERMPatientDocuments = ({
   }, [pendingDeleteDoc, deletingDocId]);
 
   useEffect(() => {
-    if (!editDoc) return undefined;
+    if (!pendingRemoveFile) return undefined;
     document.body.style.overflow = 'hidden';
     const onKey = (e) => {
-      if (e.key === 'Escape' && !savingEdit && !compressingEdit) closeEditModal();
+      if (e.key === 'Escape' && !removingFileKey) setPendingRemoveFile(null);
     };
     window.addEventListener('keydown', onKey);
     return () => {
       document.body.style.overflow = '';
       window.removeEventListener('keydown', onKey);
     };
-  }, [editDoc, savingEdit, compressingEdit]);
+  }, [pendingRemoveFile, removingFileKey]);
+
+  useEffect(() => {
+    if (!editDoc) return undefined;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !savingEdit && !compressingEdit && !viewDoc && !pendingRemoveFile) {
+        closeEditModal();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = '';
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [editDoc, savingEdit, compressingEdit, viewDoc, pendingRemoveFile]);
 
   const closeEditModal = useCallback(() => {
     if (savingEdit || compressingEdit) return;
@@ -902,6 +932,7 @@ const ERMPatientDocuments = ({
     setUploadErrorModal({
       open: true,
       message: message || 'Could not upload document.',
+      title: '',
     });
   }, []);
 
@@ -1075,7 +1106,67 @@ const ERMPatientDocuments = ({
   const requestDelete = (doc) => {
     if (!docPatientId(doc) || doc?.id == null || doc?.id === '') return;
     setViewDoc(null);
+    setPendingRemoveFile(null);
     setPendingDeleteDoc({ ...doc, id: doc.id });
+  };
+
+  const openFileView = (doc, index = 0) => {
+    if (!doc || !getDocPages(doc).length) return;
+    setViewStartIndex(index);
+    setViewDoc(doc);
+  };
+
+  const requestRemoveFile = (doc, page, index) => {
+    if (!doc?.id || !page) return;
+    setViewDoc(null);
+    setPendingDeleteDoc(null);
+    setPendingRemoveFile({ doc, page, index, lastFile: getDocPages(doc).length <= 1 });
+  };
+
+  const confirmRemoveFile = async () => {
+    const target = pendingRemoveFile;
+    const doc = target?.doc;
+    const page = target?.page;
+    const patientId = docPatientId(doc);
+    if (!patientId || !doc?.id || !page || removingFileKey) return;
+
+    const key = `${doc.id}:${page.fileId ?? page.dataUrl ?? target.index}`;
+    setRemovingFileKey(key);
+    setLocalError('');
+    dispatch(setErmError(null));
+    try {
+      if (target.lastFile) {
+        await deletePatientDocumentFromApi(patientId, doc.id);
+        setPendingRemoveFile(null);
+        if (editDoc?.id === doc.id) closeEditModal();
+        if (viewDoc?.id === doc.id) setViewDoc(null);
+        await loadApiDocuments(docPagination.current_page);
+        return;
+      }
+      const updated = await removePatientDocumentFile(patientId, doc.id, {
+        fileId: page.fileId,
+        fileUrl: page.dataUrl,
+        title: doc.title,
+        remarks: doc.remarks,
+      });
+      setPendingRemoveFile(null);
+      if (editDoc?.id === doc.id) {
+        setEditDoc((prev) => (prev?.id === doc.id ? { ...prev, ...updated, patient: updated.patient ?? prev.patient } : prev));
+      }
+      if (viewDoc?.id === doc.id) setViewDoc(updated);
+      await loadApiDocuments(docPagination.current_page);
+    } catch (e) {
+      setPendingRemoveFile(null);
+      setUploadErrorModal({
+        open: true,
+        title: 'Remove failed',
+        message: target?.lastFile
+          ? 'Could not remove this document. Try again.'
+          : e?.message || 'Could not remove this file. Try again.',
+      });
+    } finally {
+      setRemovingFileKey(null);
+    }
   };
 
   const cancelDelete = useCallback(() => {
@@ -1431,7 +1522,7 @@ const ERMPatientDocuments = ({
                     {pages.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setViewDoc(doc)}
+                        onClick={() => openFileView(doc, 0)}
                         className="text-xs font-semibold text-indigo-700 hover:underline"
                       >
                         View
@@ -1606,6 +1697,64 @@ const ERMPatientDocuments = ({
           document.body
         )}
 
+      {pendingRemoveFile &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="emr-remove-file-title"
+            onClick={() => !removingFileKey && setPendingRemoveFile(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-xl bg-white shadow-2xl border border-gray-200"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-gray-100">
+                <h3 id="emr-remove-file-title" className="text-sm font-bold text-gray-900">
+                  Remove this file?
+                </h3>
+              </div>
+              <div className="px-4 py-3">
+                <p className="text-sm text-gray-700">
+                  Remove{' '}
+                  <span className="font-semibold text-gray-900">
+                    {pendingRemoveFile.page?.fileName || pageLabel(pendingRemoveFile.index || 0)}
+                  </span>{' '}
+                  from{' '}
+                  <span className="font-semibold text-gray-900">
+                    &quot;{pendingRemoveFile.doc?.title}&quot;
+                  </span>
+                  {pendingRemoveFile.lastFile
+                    ? '? This is the only file, so the whole document will be removed.'
+                    : '? The other files stay on this document.'}
+                </p>
+                <p className="text-xs text-red-600 mt-2">This action cannot be undone.</p>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2 px-4 py-3 bg-gray-50 border-t border-gray-100">
+                <button
+                  type="button"
+                  disabled={Boolean(removingFileKey)}
+                  onClick={() => setPendingRemoveFile(null)}
+                  className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(removingFileKey)}
+                  onClick={() => void confirmRemoveFile()}
+                  className="rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {removingFileKey ? 'Removing…' : 'Remove file'}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {pendingDeleteDoc &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -1719,14 +1868,54 @@ const ERMPatientDocuments = ({
                     Leave empty to keep existing files. New files are compressed before upload.
                   </p>
                   {getDocPages(editDoc).length > 0 ? (
-                    <ul className="mt-1.5 max-h-28 overflow-y-auto rounded-md border border-slate-200 bg-slate-50 px-2 py-1">
-                      {getDocPages(editDoc).map((page, i) => (
-                        <li key={page.id || `${editDoc.id}-${i}`} className="truncate text-[11px] text-slate-600">
-                          {pageLabel(i)} · {page.fileName || 'File'}
-                        </li>
-                      ))}
+                    <ul className="mt-1.5 max-h-52 overflow-y-auto rounded-md border border-slate-200 bg-white">
+                      {getDocPages(editDoc).map((page, i) => {
+                        const fileKey = `${editDoc.id}:${page.fileId ?? page.dataUrl ?? i}`;
+                        const kind = fileKind(page);
+                        return (
+                          <li
+                            key={page.id || `${editDoc.id}-${i}`}
+                            className="flex items-center gap-2 border-b border-slate-100 px-2 py-1.5 last:border-0"
+                          >
+                            {kind === 'image' ? (
+                              <img
+                                src={page.dataUrl}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                className="h-10 w-12 shrink-0 rounded border border-slate-200 object-cover bg-white"
+                              />
+                            ) : (
+                              <span className="flex h-10 w-12 shrink-0 items-center justify-center rounded border border-slate-200 bg-slate-50 text-[10px] font-semibold text-slate-600">
+                                {kindLabel(page)}
+                              </span>
+                            )}
+                            <span className="min-w-0 flex-1 truncate text-xs text-slate-700" title={page.fileName || 'File'}>
+                              {pageLabel(i)} · {page.fileName || 'File'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openFileView(editDoc, i)}
+                              className="shrink-0 text-xs font-semibold text-indigo-700 hover:underline"
+                              aria-label={`View ${page.fileName || pageLabel(i)}`}
+                            >
+                              View
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingEdit || compressingEdit || Boolean(removingFileKey)}
+                              onClick={() => requestRemoveFile(editDoc, page, i)}
+                              className="shrink-0 text-xs font-semibold text-rose-700 hover:underline disabled:opacity-50"
+                              aria-label={`Remove ${page.fileName || pageLabel(i)}`}
+                            >
+                              {removingFileKey === fileKey ? 'Removing…' : 'Remove'}
+                            </button>
+                          </li>
+                        );
+                      })}
                     </ul>
-                  ) : null}
+                  ) : (
+                    <p className="mt-1 text-xs text-slate-500">No files on this document.</p>
+                  )}
                   {(compressingEdit || editStatusMessage) && (
                     <p className="text-[10px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">
                       {editStatusMessage || 'Compressing files…'}
@@ -1826,12 +2015,18 @@ const ERMPatientDocuments = ({
       <AlertModal
         open={uploadErrorModal.open}
         type="error"
-        title={editDoc ? 'Update failed' : 'Upload failed'}
+        title={uploadErrorModal.title || (editDoc ? 'Update failed' : 'Upload failed')}
         message={uploadErrorModal.message}
         onClose={closeUploadErrorModal}
       />
 
-      {viewDoc && <DocumentViewModal doc={viewDoc} onClose={() => setViewDoc(null)} />}
+      {viewDoc && (
+        <DocumentViewModal
+          doc={viewDoc}
+          initialIndex={viewStartIndex}
+          onClose={() => setViewDoc(null)}
+        />
+      )}
     </section>
   );
 };

@@ -307,8 +307,10 @@ const pagesFromApiRow = (row) => {
         const dataUrl = fileUrlFromApiItem(item);
         if (!dataUrl) return null;
         const fileName = fileNameFromUrl(dataUrl);
+        const fileId = item && typeof item === 'object' && item.id != null ? item.id : null;
         return {
-          id: `api-page-${row?.id}-${index}`,
+          id: fileId != null ? `file-${fileId}` : `api-page-${row?.id}-${index}`,
+          fileId,
           dataUrl,
           fileName,
           mimeType: mimeFromFileName(fileName),
@@ -319,7 +321,7 @@ const pagesFromApiRow = (row) => {
   const fileUrl = String(row?.file || '').trim();
   if (!fileUrl) return [];
   const fileName = fileNameFromUrl(fileUrl);
-  return [{ id: `api-page-${row?.id}`, dataUrl: fileUrl, fileName, mimeType: mimeFromFileName(fileName) }];
+  return [{ id: `api-page-${row?.id}`, fileId: null, dataUrl: fileUrl, fileName, mimeType: mimeFromFileName(fileName) }];
 };
 
 /** GET /api/billing/patients/{id}/documents/ — paginated patient file list. */
@@ -535,6 +537,94 @@ export async function createPatientDocument(patientPk, { title, remarks = '', fi
   }
   const row = res.data?.id != null ? res.data : res.data?.data ?? res.data;
   return mapPatientDocumentFromApi(row);
+}
+
+const fileStillOnDocument = (doc, fileId, fileUrl) =>
+  (doc?.pages || []).some((page) => {
+    if (fileId != null && page?.fileId != null && String(page.fileId) === String(fileId)) return true;
+    return Boolean(fileUrl) && String(page?.dataUrl || '') === String(fileUrl);
+  });
+
+const patchRemoveDocumentFile = async (url, headers, { patientId, title, remarks, field, value }) => {
+  const formData = new FormData();
+  if (patientId) formData.append('patient', patientId);
+  if (title) {
+    formData.append('title', title);
+    formData.append('name', title);
+  }
+  if (remarks !== undefined) formData.append('remarks', String(remarks || '').trim());
+  formData.append(field, value);
+  return axios.patch(url, formData, { headers });
+};
+
+/** Remove one uploaded file from a patient document. Keeps the document and the other files. */
+export async function removePatientDocumentFile(patientPk, documentId, { fileId, fileUrl, title, remarks } = {}) {
+  const base = getBase();
+  if (!base) throw new Error('Set VITE_BASEURL_CARE to update patient documents.');
+  const docId = String(documentId ?? '').trim();
+  if (!docId) throw new Error('Document is required.');
+
+  const current = await fetchPatientDocument(docId);
+  const pages = Array.isArray(current.pages) ? current.pages : [];
+  if (pages.length <= 1) {
+    throw new Error('Keep at least one file, or remove the whole document.');
+  }
+
+  const match =
+    pages.find((page) => fileId != null && page.fileId != null && String(page.fileId) === String(fileId)) ||
+    pages.find((page) => fileUrl && String(page.dataUrl || '') === String(fileUrl));
+  if (!match) throw new Error('This file was not found on the document.');
+  const targetId = match.fileId;
+  if (targetId == null || targetId === '') {
+    throw new Error('This file cannot be removed on its own.');
+  }
+
+  const url = `${base}/api/billing/patient-documents/${encodeURIComponent(docId)}/`;
+  const token = getToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const patientId = String(patientPk ?? current.patient ?? '').trim();
+  const attempts = [
+    { field: 'remove_files', value: String(targetId) },
+    { field: 'delete_files', value: String(targetId) },
+  ];
+
+  let lastError = null;
+  for (const attempt of attempts) {
+    try {
+      await patchRemoveDocumentFile(url, headers, {
+        patientId,
+        title: title || current.title,
+        remarks: remarks !== undefined ? remarks : current.remarks,
+        field: attempt.field,
+        value: attempt.value,
+      });
+    } catch (error) {
+      lastError = error;
+      const status = error?.response?.status;
+      if (status === 401 || status === 403) throw new Error('You do not have permission to remove this file.');
+      if (status === 404) throw new Error('This document was not found.');
+      continue;
+    }
+
+    let after;
+    try {
+      after = await fetchPatientDocument(docId);
+    } catch (error) {
+      if (error?.message === 'This document was not found.') {
+        throw new Error('Could not remove this file. The document is no longer available.');
+      }
+      throw error;
+    }
+    if (!fileStillOnDocument(after, targetId, match.dataUrl)) return after;
+    if ((after.pages || []).length < pages.length - 1) {
+      throw new Error('Could not remove this file. Try again.');
+    }
+  }
+
+  if (lastError?.response?.status === 401 || lastError?.response?.status === 403) {
+    throw new Error('You do not have permission to remove this file.');
+  }
+  throw new Error('Could not remove this file. Try again.');
 }
 
 /** PATCH /api/billing/patient-documents/{recordId}/ — title, remarks, files when replacing attachments */
