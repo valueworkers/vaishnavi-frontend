@@ -157,7 +157,7 @@ function variantPatch(variant, line, keys) {
 function resourcePatch(form, keys) {
   const patch = {}
   keys.forEach((key) => {
-    if (key === 'venueId') patch.venue = form.venueId ? Number(form.venueId) : null
+    if (key === 'venueId') patch.venues = form.venueId ? [Number(form.venueId)] : []
     else if (key === 'reorderLevel') patch.reorderLevel = Number(form.reorderLevel)
     else if (key === 'rentPrice') patch.rent_price_per_unit_per_day = money2(form.rentPrice)
     else if (key === 'tags') patch.tags = parseTags(form.tags)

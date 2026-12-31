@@ -89,6 +89,9 @@ function normalizeResource(r) {
       : rent != null && rent !== ''
         ? rent
         : r.price ?? r.rate ?? ''
+  const listed = Array.isArray(r.venues) ? r.venues[0] : null
+  const venue = r.venue ?? (listed && typeof listed === 'object' ? listed.id : listed) ?? null
+  const venueName = r.venue_name || (listed && typeof listed === 'object' ? listed.name : '') || ''
   return {
     ...r,
     id: r.id,
@@ -97,6 +100,8 @@ function normalizeResource(r) {
     category: r.category || '',
     description: r.description || '',
     address: r.address || '',
+    venue,
+    venue_name: venueName,
     totalQuantity: r.total_quantity ?? r.totalQuantity ?? 0,
     availableQuantity: r.available_quantity ?? r.availableQuantity ?? 0,
     rentPrice: rent ?? '',

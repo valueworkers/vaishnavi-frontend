@@ -1798,6 +1798,19 @@ export default function ResourceBooking({ toolbarHost = null }) {
     }
   }
 
+  const clearMonthEndPatient = () => {
+    setInvoicePatient(null)
+    setInvoiceData(null)
+    setCustomInvoices([])
+    setCustomInvoiceCount(0)
+    setCustomInvoicesError('')
+    setCustomSelectedId(null)
+    setPdfOpen(false)
+    setPaymentOpen(false)
+    setShowInvColumnChooser(false)
+    setInvExportError('')
+  }
+
   const openRecordPayment = () => {
     if (!canRecordPayment) {
       setBanner({
@@ -2479,6 +2492,14 @@ export default function ResourceBooking({ toolbarHost = null }) {
             >
               {invoiceLoading ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               Refresh
+            </button>
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={!invoicePatient}
+              onClick={clearMonthEndPatient}
+            >
+              Clear
             </button>
             <div className="relative" ref={invChooserRef}>
               <button
