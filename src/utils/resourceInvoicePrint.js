@@ -98,6 +98,7 @@ export function buildResourceInvoicePrintHtml({
   notes = '',
   terms = '',
   statusLabel = 'Resource booking invoice',
+  hideStatus = false,
 } = {}) {
   const cols =
     Array.isArray(columns) && columns.length
@@ -278,9 +279,9 @@ export function buildResourceInvoicePrintHtml({
         </div>
       </div>
       <div class="right">
-        <p class="badge">${escapeHtml(statusLabel)}</p>
+        ${hideStatus ? '' : `<p class="badge">${escapeHtml(statusLabel)}</p>`}
         <p class="inv-no">${escapeHtml(invoice.number || '—')}</p>
-        ${invoice.status ? `<p class="meta">Status: ${escapeHtml(invoice.status)}</p>` : ''}
+        ${!hideStatus && invoice.status ? `<p class="meta">Status: ${escapeHtml(invoice.status)}</p>` : ''}
         <p class="meta">Issue: ${escapeHtml(invoice.date || '—')}</p>
         ${invoice.due ? `<p class="meta">Due: ${escapeHtml(invoice.due)}</p>` : ''}
         ${invoice.period ? `<p class="meta">Period: ${escapeHtml(invoice.period)}</p>` : ''}

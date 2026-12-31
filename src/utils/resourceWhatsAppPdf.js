@@ -220,7 +220,7 @@ export async function buildMonthEndInvoicePdfFile(options = {}) {
   const generatePDF = (await import('react-to-pdf')).default
   const org = { ...(options.org || {}) }
   org.logoUrl = await inlineLogo(org.logoUrl || '/logoVaishnavi.png')
-  const html = buildResourceInvoicePrintHtml({ ...options, org })
+  const html = buildResourceInvoicePrintHtml({ ...options, org, hideStatus: true })
 
   const iframe = document.createElement('iframe')
   iframe.setAttribute('aria-hidden', 'true')
