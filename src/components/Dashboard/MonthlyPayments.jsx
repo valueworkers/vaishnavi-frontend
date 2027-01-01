@@ -45,6 +45,78 @@ const COLUMN_LABELS = {
   updated_at: 'Updated At',
   mapping_meta: 'Mapping Meta',
   mapping_status: 'Mapping Status',
+  booking_type: 'Booking Type',
+  location_type: 'Booking Type',
+  booking_location_type: 'Booking Type',
+  locality: 'Locality',
+  booking_locality: 'Locality',
+};
+
+const BOOKING_TYPE_COLUMNS = new Set(['booking_type', 'location_type', 'booking_location_type']);
+const LOCALITY_COLUMNS = new Set(['locality', 'booking_locality']);
+
+const BOOKING_TYPE_FILTER_OPTIONS = [
+  { value: '', label: 'All' },
+  { value: 'CLIENT_SIDE', label: 'Client Side' },
+  { value: 'IN_HOUSE', label: 'In House' },
+  { value: 'OPD', label: 'OPD' },
+];
+
+const LOCALITY_FILTER_OPTIONS = [
+  { value: '', label: 'All' },
+  { value: 'Hegde Nagar', label: 'Hegde Nagar', pattern: /hegde\s*nagar/i },
+  { value: 'Malleshwaram', label: 'Malleshwaram', pattern: /malles(?:h)?waram/i },
+];
+
+const unwrapLocationText = (value) => {
+  if (value == null || value === '') return '';
+  if (Array.isArray(value)) {
+    return value.map(unwrapLocationText).filter(Boolean).join(', ');
+  }
+  if (typeof value === 'object') {
+    const label =
+      value.address ?? value.locality ?? value.name ?? value.label ?? value.title ?? value.full_name ?? null;
+    return label != null ? unwrapLocationText(label) : '';
+  }
+  const text = String(value).trim();
+  if (!text || text === '[object Object]') return '';
+  if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') return unwrapLocationText(parsed);
+    } catch {
+      return text;
+    }
+  }
+  return text;
+};
+
+const resolvePaymentBookingType = (payment) => {
+  const raw =
+    payment?.booking_type ||
+    payment?.location_type ||
+    payment?.booking_location_type ||
+    payment?.booking?.booking_type ||
+    payment?.booking?.location_type ||
+    '';
+  const type = String(raw)
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  return type === 'CLIENT' ? 'CLIENT_SIDE' : type;
+};
+
+const resolvePaymentLocalityText = (payment) =>
+  unwrapLocationText(payment?.locality) ||
+  unwrapLocationText(payment?.booking_locality) ||
+  unwrapLocationText(payment?.location) ||
+  unwrapLocationText(payment?.booking?.locality) ||
+  '';
+
+const paymentMatchesPlaceFilters = (payment, bookingTypeFilter, localityOption) => {
+  if (bookingTypeFilter && resolvePaymentBookingType(payment) !== bookingTypeFilter) return false;
+  if (localityOption?.pattern && !localityOption.pattern.test(resolvePaymentLocalityText(payment))) return false;
+  return true;
 };
 
 const MONTH_OPTIONS = [
@@ -456,6 +528,13 @@ const MonthlyPayments = () => {
   const [showInvoiceStatusFilterMenu, setShowInvoiceStatusFilterMenu] = useState(false);
   const [listOrdering, setListOrdering] = useState('');
   const [showAmountOrderingMenu, setShowAmountOrderingMenu] = useState(false);
+  const [bookingTypeFilter, setBookingTypeFilter] = useState('');
+  const [localityFilter, setLocalityFilter] = useState('');
+  const [showBookingTypeFilterMenu, setShowBookingTypeFilterMenu] = useState(false);
+  const [showLocalityFilterMenu, setShowLocalityFilterMenu] = useState(false);
+  const [filteredPool, setFilteredPool] = useState(null);
+  const [clientPage, setClientPage] = useState(1);
+  const [filterReloadKey, setFilterReloadKey] = useState(0);
   const [columnOrder, setColumnOrder] = useState(() => [...KNOWN_COLUMN_ORDER]);
   const [columnVisibility, setColumnVisibility] = useState(() =>
     Object.fromEntries(
@@ -468,7 +547,11 @@ const MonthlyPayments = () => {
   const mappedFilterRef = useRef(null);
   const invoiceStatusFilterRef = useRef(null);
   const amountOrderingRef = useRef(null);
+  const bookingTypeFilterRef = useRef(null);
+  const localityFilterRef = useRef(null);
   const totalCountRef = useRef(0);
+  const isClientFiltering = Boolean(bookingTypeFilter || localityFilter);
+  const localityOption = LOCALITY_FILTER_OPTIONS.find((option) => option.value === localityFilter);
 
   const baseUrl = String(import.meta.env.VITE_BASEURL_CARE || '').replace(/\/$/, '');
 
@@ -649,12 +732,121 @@ const MonthlyPayments = () => {
       setError('Missing VITE_BASEURL_CARE in .env');
       return;
     }
+    if (isClientFiltering) return;
+    setFilteredPool(null);
     const requestUrl = buildPaymentsRequestUrl();
     if (requestUrl) fetchPayments(requestUrl);
-  }, [baseUrl, paidMonth, paidYear, pageSize, isAllPageSize, showAllMonths, appliedSearch, mappedFilter, invoiceStatusFilter, listOrdering, buildPaymentsRequestUrl]);
+  }, [baseUrl, paidMonth, paidYear, pageSize, isAllPageSize, showAllMonths, appliedSearch, mappedFilter, invoiceStatusFilter, listOrdering, isClientFiltering, buildPaymentsRequestUrl]);
 
   useEffect(() => {
-    if (!baseUrl || isAllPageSize) return;
+    if (!baseUrl || !isClientFiltering) return undefined;
+
+    const token = localStorage.getItem('access_token');
+    if (!token) {
+      setError('Authorization token missing. Please log in again.');
+      setPayments([]);
+      setFilteredPool([]);
+      return undefined;
+    }
+
+    let cancelled = false;
+    setIsLoading(true);
+    setIsLoadingPeriodTotal(true);
+    setPayments([]);
+    setFilteredPool(null);
+    setError('');
+
+    const loadFilteredPayments = async () => {
+      try {
+        let nextRequestUrl = buildPeriodAmountRequestUrl();
+        const allRows = [];
+
+        while (nextRequestUrl && !cancelled) {
+          const response = await axios.get(nextRequestUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const data = response.data || {};
+          const rows = Array.isArray(data.results) ? data.results : [];
+          allRows.push(...rows);
+          nextRequestUrl = data.next ? buildPeriodAmountRequestUrl(data.next) : null;
+        }
+
+        if (cancelled) return;
+
+        const matched = allRows.filter((row) =>
+          paymentMatchesPlaceFilters(row, bookingTypeFilter, localityOption)
+        );
+        setFilteredPool(matched);
+        syncColumnsFromRecords(allRows, setColumnOrder, setColumnVisibility);
+        totalCountRef.current = matched.length;
+        setPeriodTotalAmount(sumAmountsFromApi(matched));
+        setClientPage(1);
+      } catch (err) {
+        console.error('Monthly payments place filter error:', err);
+        if (!cancelled) {
+          setError(
+            err?.response?.status === 401
+              ? 'Your login has expired. Please sign in again.'
+              : 'Could not load payments for this filter. Use Refresh to try again.'
+          );
+          setPayments([]);
+          setFilteredPool([]);
+          setPeriodTotalAmount(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+          setIsLoadingPeriodTotal(false);
+        }
+      }
+    };
+
+    loadFilteredPayments();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    baseUrl,
+    isClientFiltering,
+    buildPeriodAmountRequestUrl,
+    bookingTypeFilter,
+    localityOption,
+    filterReloadKey,
+  ]);
+
+  useEffect(() => {
+    if (!isClientFiltering || filteredPool == null) return;
+    const total = filteredPool.length;
+    if (isAllPageSize) {
+      setPayments(filteredPool);
+      setPagination({
+        next: null,
+        previous: null,
+        currentPage: 1,
+        totalPages: 1,
+        count: total,
+      });
+      return;
+    }
+    const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1);
+    const page = Math.min(Math.max(1, clientPage), totalPages);
+    const start = (page - 1) * pageSize;
+    setPayments(filteredPool.slice(start, start + pageSize));
+    setPagination({
+      next: page < totalPages,
+      previous: page > 1,
+      currentPage: page,
+      totalPages,
+      count: total,
+    });
+  }, [isClientFiltering, filteredPool, clientPage, pageSize, isAllPageSize]);
+
+  useEffect(() => {
+    setClientPage(1);
+  }, [pageSize, isAllPageSize, bookingTypeFilter, localityFilter]);
+
+  useEffect(() => {
+    if (!baseUrl || isAllPageSize || isClientFiltering) return;
 
     const token = localStorage.getItem('access_token');
     if (!token) return;
@@ -692,7 +884,7 @@ const MonthlyPayments = () => {
     return () => {
       cancelled = true;
     };
-  }, [baseUrl, paidMonth, paidYear, showAllMonths, appliedSearch, mappedFilter, invoiceStatusFilter, listOrdering, isAllPageSize, buildPeriodAmountRequestUrl]);
+  }, [baseUrl, paidMonth, paidYear, showAllMonths, appliedSearch, mappedFilter, invoiceStatusFilter, listOrdering, isAllPageSize, isClientFiltering, buildPeriodAmountRequestUrl]);
 
   useEffect(() => {
     if (!showColumnChooser) return;
@@ -737,6 +929,28 @@ const MonthlyPayments = () => {
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [showAmountOrderingMenu]);
+
+  useEffect(() => {
+    if (!showBookingTypeFilterMenu) return;
+    const onDocClick = (event) => {
+      if (bookingTypeFilterRef.current && !bookingTypeFilterRef.current.contains(event.target)) {
+        setShowBookingTypeFilterMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [showBookingTypeFilterMenu]);
+
+  useEffect(() => {
+    if (!showLocalityFilterMenu) return;
+    const onDocClick = (event) => {
+      if (localityFilterRef.current && !localityFilterRef.current.contains(event.target)) {
+        setShowLocalityFilterMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [showLocalityFilterMenu]);
 
   const visibleColumns = useMemo(
     () => columnOrder.filter((id) => !EXCLUDED_COLUMNS.has(id) && columnVisibility[id] !== false),
@@ -788,7 +1002,11 @@ const MonthlyPayments = () => {
     return start === end ? String(start) : `${start}–${end}`;
   }, [payments.length, pagination.currentPage, pagination.totalPages, pageSize, isAllPageSize]);
 
-  const periodAmountLabel = showAllMonths ? 'Amount (full year)' : 'Amount (for all month)';
+  const periodAmountLabel = isClientFiltering
+    ? 'Amount (filtered)'
+    : showAllMonths
+      ? 'Amount (full year)'
+      : 'Amount (for all month)';
 
   const showTotalCountOption =
     pagination.count > 0 && !PAGE_SIZE_PRESETS.includes(pagination.count);
@@ -823,23 +1041,67 @@ const MonthlyPayments = () => {
     const columnNote = hasHiddenColumns
       ? `${exportColumnIds.length} selected column(s)`
       : 'All columns';
+    const filterNotes = [
+      appliedSearch ? `Search: ${appliedSearch}` : '',
+      bookingTypeFilter
+        ? `Booking type: ${BOOKING_TYPE_FILTER_OPTIONS.find((option) => option.value === bookingTypeFilter)?.label || bookingTypeFilter}`
+        : '',
+      localityFilter ? `Locality: ${localityFilter}` : '',
+      mappedFilter === true ? 'Mapped only' : mappedFilter === false ? 'Unmapped only' : '',
+      invoiceStatusFilter ? `Invoice status: ${formatInvoiceStatusLabel(invoiceStatusFilter)}` : '',
+    ].filter(Boolean);
+    const rowNote =
+      pagination.count > payments.length
+        ? `${displayedRowRange} of ${pagination.count} total`
+        : displayedRowRange;
 
     printWindow.document.write(`
       <html>
         <head>
           <title>Monthly Payments</title>
           <style>
-            body { font-family: Arial, sans-serif; padding: 24px; color: #1e293b; }
-            h2 { margin: 0 0 8px; }
-            p { margin: 0 0 16px; color: #475569; }
-            table { width: 100%; border-collapse: collapse; font-size: 12px; }
-            th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; vertical-align: top; }
+            @page { size: A4 landscape; margin: 8mm; }
+            * { box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; margin: 0; color: #1e293b; }
+            h2 { margin: 0 0 8px; font-size: 16px; }
+            p { margin: 0 0 10px; color: #475569; font-size: 11px; }
+            .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
+            .summary div { border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; }
+            .summary span { display: block; font-size: 9px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #64748b; }
+            .summary strong { display: block; margin-top: 2px; font-size: 12px; color: #0f172a; }
+            .summary .amount { color: #065f46; }
+            table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 8px; }
+            th, td { border: 1px solid #cbd5e1; padding: 3px 4px; text-align: left; vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
             th { background: #f1f5f9; font-weight: 700; }
+            thead { display: table-header-group; }
+            tr { break-inside: avoid; page-break-inside: avoid; }
+            @media print {
+              body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            }
           </style>
         </head>
         <body>
           <h2>Monthly Payments — ${escapeHtml(periodLabel)}</h2>
-          <p>Rows on this page: ${payments.length}${pagination.count ? ` of ${pagination.count} total` : ''} · ${columnNote}</p>
+          <div class="summary">
+            <div>
+              <span>Period</span>
+              <strong>${escapeHtml(periodLabel)}</strong>
+              ${showAllMonths ? '<p>Year filter only (Jan–Dec)</p>' : ''}
+            </div>
+            <div>
+              <span>Rows</span>
+              <strong>${escapeHtml(rowNote)}</strong>
+            </div>
+            <div>
+              <span>Amount (this page)</span>
+              <strong class="amount">${escapeHtml(pageTotalAmountDisplay)}</strong>
+            </div>
+            <div>
+              <span>${escapeHtml(periodAmountLabel)}</span>
+              <strong class="amount">${escapeHtml(periodTotalAmountDisplay)}</strong>
+            </div>
+          </div>
+          <p>${escapeHtml(columnNote)}${filterNotes.length ? ` · ${escapeHtml(filterNotes.join(' · '))}` : ''}</p>
           <table>
             <thead><tr>${headers}</tr></thead>
             <tbody>${rows}</tbody>
@@ -849,7 +1111,7 @@ const MonthlyPayments = () => {
     `);
     printWindow.document.close();
     printWindow.focus();
-    printWindow.print();
+    setTimeout(() => printWindow.print(), 250);
   };
 
   const exportExcel = () => {
@@ -984,6 +1246,36 @@ const MonthlyPayments = () => {
             ) : null}
           </select>
         </label>
+        <label className="flex items-center gap-1 text-[11px] text-gray-600">
+          Booking type
+          <select
+            value={bookingTypeFilter}
+            onChange={(e) => setBookingTypeFilter(e.target.value)}
+            aria-label="Filter by booking type"
+            className="rounded border border-gray-300 bg-white px-2 py-1 text-xs text-gray-900"
+          >
+            {BOOKING_TYPE_FILTER_OPTIONS.map((option) => (
+              <option key={option.value || 'all'} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-1 text-[11px] text-gray-600">
+          Locality
+          <select
+            value={localityFilter}
+            onChange={(e) => setLocalityFilter(e.target.value)}
+            aria-label="Filter by locality"
+            className="rounded border border-gray-300 bg-white px-2 py-1 text-xs text-gray-900"
+          >
+            {LOCALITY_FILTER_OPTIONS.map((option) => (
+              <option key={option.value || 'all'} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <div className="relative" ref={chooserRef}>
           <button
             type="button"
@@ -1040,6 +1332,10 @@ const MonthlyPayments = () => {
           <button
             type="button"
             onClick={() => {
+              if (isClientFiltering) {
+                setFilterReloadKey((key) => key + 1);
+                return;
+              }
               const requestUrl = buildPaymentsRequestUrl();
               if (requestUrl) fetchPayments(requestUrl);
             }}
@@ -1079,7 +1375,7 @@ const MonthlyPayments = () => {
 
       {isLoading ? (
         <div className="rounded border border-gray-200 bg-white px-4 py-8 text-center text-xs text-gray-600">
-          {isAllPageSize
+          {isClientFiltering || isAllPageSize
             ? `Loading all payments for ${periodLabel}...`
             : `Loading payments for ${periodLabel}...`}
         </div>
@@ -1094,9 +1390,13 @@ const MonthlyPayments = () => {
             {invoiceStatusFilter
               ? ` (${formatInvoiceStatusLabel(invoiceStatusFilter).toLowerCase()} invoices)`
               : ''}
+            {bookingTypeFilter
+              ? ` (${BOOKING_TYPE_FILTER_OPTIONS.find((option) => option.value === bookingTypeFilter)?.label || bookingTypeFilter})`
+              : ''}
+            {localityFilter ? ` in ${localityFilter}` : ''}
             .
           </p>
-          {mappedFilter !== null || appliedSearch || invoiceStatusFilter ? (
+          {mappedFilter !== null || appliedSearch || invoiceStatusFilter || bookingTypeFilter || localityFilter ? (
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
               {mappedFilter !== null ? (
                 <button
@@ -1131,6 +1431,30 @@ const MonthlyPayments = () => {
                   Clear search
                 </button>
               ) : null}
+              {bookingTypeFilter ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBookingTypeFilter('');
+                    setShowBookingTypeFilterMenu(false);
+                  }}
+                  className="rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                >
+                  Clear booking type
+                </button>
+              ) : null}
+              {localityFilter ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalityFilter('');
+                    setShowLocalityFilterMenu(false);
+                  }}
+                  className="rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                >
+                  Clear locality
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1141,6 +1465,8 @@ const MonthlyPayments = () => {
               showMappedFilterMenu ||
               showInvoiceStatusFilterMenu ||
               showAmountOrderingMenu ||
+              showBookingTypeFilterMenu ||
+              showLocalityFilterMenu ||
               payments.length <= 4
                 ? 'min-h-[16rem]'
                 : ''
@@ -1185,6 +1511,8 @@ const MonthlyPayments = () => {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setShowAmountOrderingMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu(false);
                                 setListOrdering((prev) =>
                                   prev === 'patient__first_name' ? '' : 'patient__first_name'
                                 );
@@ -1206,6 +1534,8 @@ const MonthlyPayments = () => {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setShowAmountOrderingMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu(false);
                                 setListOrdering((prev) =>
                                   prev === '-patient__first_name' ? '' : '-patient__first_name'
                                 );
@@ -1234,6 +1564,8 @@ const MonthlyPayments = () => {
                                 setShowAmountOrderingMenu((prev) => !prev);
                                 setShowMappedFilterMenu(false);
                                 setShowInvoiceStatusFilterMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu(false);
                               }}
                               className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-slate-200/80 ${
                                 isAmountOrdering(listOrdering) ? 'text-indigo-600' : 'text-slate-400'
@@ -1287,6 +1619,8 @@ const MonthlyPayments = () => {
                                 setShowInvoiceStatusFilterMenu((prev) => !prev);
                                 setShowMappedFilterMenu(false);
                                 setShowAmountOrderingMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu(false);
                               }}
                               className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-slate-200/80 ${
                                 invoiceStatusFilter ? 'text-indigo-600' : 'text-slate-400'
@@ -1322,6 +1656,111 @@ const MonthlyPayments = () => {
                             ) : null}
                           </span>
                         ) : null}
+                        {BOOKING_TYPE_COLUMNS.has(colId) ? (
+                          <span className="relative shrink-0" ref={bookingTypeFilterRef}>
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setShowMappedFilterMenu(false);
+                                setShowInvoiceStatusFilterMenu(false);
+                                setShowAmountOrderingMenu(false);
+                                setShowLocalityFilterMenu(false);
+                                setShowBookingTypeFilterMenu((prev) => !prev);
+                              }}
+                              className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-slate-200/80 ${
+                                bookingTypeFilter ? 'text-indigo-600' : 'text-slate-400'
+                              }`}
+                              title={
+                                bookingTypeFilter
+                                  ? `Filter by booking type: ${
+                                      BOOKING_TYPE_FILTER_OPTIONS.find((option) => option.value === bookingTypeFilter)
+                                        ?.label || bookingTypeFilter
+                                    }`
+                                  : 'Filter by booking type'
+                              }
+                              aria-label="Filter by booking type"
+                              aria-expanded={showBookingTypeFilterMenu}
+                            >
+                              ▼
+                            </button>
+                            {showBookingTypeFilterMenu ? (
+                              <div
+                                className="absolute right-0 top-full z-50 mt-1 min-w-[8.5rem] rounded-md border border-slate-200 bg-white py-1 shadow-lg"
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                {BOOKING_TYPE_FILTER_OPTIONS.map((option) => (
+                                  <button
+                                    key={option.value || 'all'}
+                                    type="button"
+                                    onClick={() => {
+                                      setBookingTypeFilter(option.value);
+                                      setShowBookingTypeFilterMenu(false);
+                                    }}
+                                    className={`block w-full px-2 py-1 text-left text-[11px] hover:bg-slate-50 ${
+                                      bookingTypeFilter === option.value
+                                        ? 'font-semibold text-indigo-700'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {option.label}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </span>
+                        ) : null}
+                        {LOCALITY_COLUMNS.has(colId) ? (
+                          <span className="relative shrink-0" ref={localityFilterRef}>
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setShowMappedFilterMenu(false);
+                                setShowInvoiceStatusFilterMenu(false);
+                                setShowAmountOrderingMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu((prev) => !prev);
+                              }}
+                              className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-slate-200/80 ${
+                                localityFilter ? 'text-indigo-600' : 'text-slate-400'
+                              }`}
+                              title={localityFilter ? `Filter by locality: ${localityFilter}` : 'Filter by locality'}
+                              aria-label="Filter by locality"
+                              aria-expanded={showLocalityFilterMenu}
+                            >
+                              ▼
+                            </button>
+                            {showLocalityFilterMenu ? (
+                              <div
+                                className="absolute right-0 top-full z-50 mt-1 min-w-[8.5rem] rounded-md border border-slate-200 bg-white py-1 shadow-lg"
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                {LOCALITY_FILTER_OPTIONS.map((option) => (
+                                  <button
+                                    key={option.value || 'all'}
+                                    type="button"
+                                    onClick={() => {
+                                      setLocalityFilter(option.value);
+                                      setShowLocalityFilterMenu(false);
+                                    }}
+                                    className={`block w-full px-2 py-1 text-left text-[11px] hover:bg-slate-50 ${
+                                      localityFilter === option.value
+                                        ? 'font-semibold text-indigo-700'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {option.label}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </span>
+                        ) : null}
                         {colId === 'is_mapped' ? (
                           <span className="relative shrink-0" ref={mappedFilterRef}>
                             <button
@@ -1332,6 +1771,8 @@ const MonthlyPayments = () => {
                                 setShowMappedFilterMenu((prev) => !prev);
                                 setShowInvoiceStatusFilterMenu(false);
                                 setShowAmountOrderingMenu(false);
+                                setShowBookingTypeFilterMenu(false);
+                                setShowLocalityFilterMenu(false);
                               }}
                               className={`ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[9px] leading-none hover:bg-slate-200/80 ${
                                 mappedFilter === null ? 'text-slate-400' : 'text-indigo-600'
@@ -1430,6 +1871,10 @@ const MonthlyPayments = () => {
                     type="button"
                     disabled={!pagination.previous || isLoading || isLoadingMore}
                     onClick={() => {
+                      if (isClientFiltering) {
+                        setClientPage((page) => Math.max(1, page - 1));
+                        return;
+                      }
                       const requestUrl = buildPaymentsRequestUrl(pagination.previous);
                       if (requestUrl) fetchPayments(requestUrl, true);
                     }}
@@ -1441,6 +1886,10 @@ const MonthlyPayments = () => {
                     type="button"
                     disabled={!pagination.next || isLoading || isLoadingMore}
                     onClick={() => {
+                      if (isClientFiltering) {
+                        setClientPage((page) => page + 1);
+                        return;
+                      }
                       const requestUrl = buildPaymentsRequestUrl(pagination.next);
                       if (requestUrl) fetchPayments(requestUrl, true);
                     }}

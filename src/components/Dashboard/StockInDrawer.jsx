@@ -1,7 +1,18 @@
 import { useEffect, useState } from 'react'
+// import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FiPlus, FiTrash2, FiX } from 'react-icons/fi'
 import { CGST_SGST_RATE_OPTIONS, IGST_RATE_OPTIONS } from '../../utils/gst'
+// Invoice OCR is paused. Uncomment when upload-and-fill is resumed.
+// import { checkStockInInvoiceParse, extractStockInInvoice } from '../../utils/stockInInvoiceOcr'
+//
+// if (import.meta.env.DEV) {
+//   try {
+//     checkStockInInvoiceParse()
+//   } catch (err) {
+//     console.error(err)
+//   }
+// }
 
 const MODES = [
   ['resource', 'New resource'],
@@ -67,6 +78,10 @@ export default function StockInDrawer({
   const [detail, setDetail] = useState(null)
   const [detailStatus, setDetailStatus] = useState('idle') // idle | loading | ready | error
   const [detailAttempt, setDetailAttempt] = useState(0)
+  // const [reading, setReading] = useState(false)
+  // const [readNote, setReadNote] = useState('')
+  const [asResources, setAsResources] = useState(false)
+  // const invoiceInputRef = useRef(null)
 
   useEffect(() => {
     if (!open) return
@@ -75,6 +90,9 @@ export default function StockInDrawer({
     setDetail(null)
     setDetailStatus('idle')
     setError('')
+    // setReading(false)
+    // setReadNote('')
+    setAsResources(false)
   }, [open, initial])
 
   useEffect(() => {
@@ -117,6 +135,116 @@ export default function StockInDrawer({
     setError('')
   }
 
+  /* Invoice OCR fill is paused.
+  const nearestRate = (gstType, total) => {
+    const options = gstType === 'igst' ? IGST_RATE_OPTIONS : CGST_SGST_RATE_OPTIONS
+    const target = Number(total)
+    if (!Number.isFinite(target)) return ''
+    let best = options[0]
+    for (const opt of options) {
+      if (Math.abs(opt.total - target) < Math.abs(best.total - target)) best = opt
+    }
+    return best.value
+  }
+
+  const applyInvoice = (fields, file, text = '', fillMode = mode) => {
+    setF((prev) => {
+      const next = { ...prev, invoiceFile: file || prev.invoiceFile }
+      const haystack = String(text || '').toLowerCase()
+      const locationHit = locations.find((row) => row.name && haystack.includes(String(row.name).toLowerCase()))
+      if (locationHit) next.locationId = String(locationHit.id)
+      if (fillMode === 'resource') {
+        const categoryHit = categories.find((row) => row.name && haystack.includes(String(row.name).toLowerCase()))
+        if (categoryHit) next.categoryId = String(categoryHit.id)
+      }
+      if (fields.invoiceNumber) next.invoiceNumber = fields.invoiceNumber
+      if (fields.invoiceDate) next.invoiceDate = fields.invoiceDate
+      if (fields.storageLocation) next.storageLocation = fields.storageLocation
+      if (fillMode === 'resource' && fields.resourceName && !(fields.lines?.length > 0)) next.name = fields.resourceName
+      if (fields.gstType) {
+        next.gstType = fields.gstType
+        const rate = nearestRate(fields.gstType, fields.gstRateTotal)
+        if (rate) next.gstRateValue = rate
+      }
+      const vendorHit = vendors.find((row) => {
+        const gstin = String(row.gstin || '').toUpperCase()
+        return (
+          (fields.vendorGstin && gstin && gstin === fields.vendorGstin) ||
+          (fields.vendorName && row.name.toLowerCase() === fields.vendorName.toLowerCase())
+        )
+      })
+      if (vendorHit) {
+        next.vendorId = String(vendorHit.id)
+      } else if (fields.vendorName) {
+        next.vendorId = NEW
+        next.vendorName = fields.vendorName
+        if (fields.vendorGstin) next.vendorGstin = fields.vendorGstin
+        if (fields.vendorPhone) next.vendorPhone = fields.vendorPhone
+      }
+      if (fields.lines?.length) {
+        if (fillMode === 'quantity' && fields.lines.length === 1) {
+          const line = fields.lines[0]
+          next.lines = [{ ...prev.lines[0], quantity: line.quantity || prev.lines[0].quantity, unitCost: line.unitCost || prev.lines[0].unitCost }]
+          const sku = String(line.sku || '').toLowerCase()
+          const name = String(line.name || '').toLowerCase()
+          const resource = items.find((row) => row.name.toLowerCase() === name || row.variants?.some((v) => String(v.sku || '').toLowerCase() === sku || v.name.toLowerCase() === name))
+          if (resource) {
+            next.itemId = String(resource.id)
+            const variant = (resource.variants || []).find(
+              (v) => String(v.sku || '').toLowerCase() === sku || v.name.toLowerCase() === name,
+            )
+            if (variant) next.variantId = String(variant.id)
+          }
+        } else {
+          next.lines = fields.lines.map((line) => ({
+            ...newLine(),
+            name: line.name || '',
+            sku: line.sku || '',
+            quantity: line.quantity || '',
+            unitCost: line.unitCost || '',
+            price: line.price || line.unitCost || '',
+          }))
+        }
+      }
+      return next
+    })
+  }
+
+  const readInvoiceFile = async (file) => {
+    if (!file || reading || saving) return
+    if (!FILE_OK.test(file.type) && !/\.(pdf|jpe?g|png|webp)$/i.test(file.name)) {
+      setError('Invoice file must be a PDF or image.')
+      return
+    }
+    if (file.size > FILE_MAX) {
+      setError('Invoice file must be 10 MB or smaller.')
+      return
+    }
+    setError('')
+    setReading(true)
+    setReadNote('Reading the uploaded file…')
+    setF((prev) => ({ ...prev, invoiceFile: file }))
+    try {
+      const { text, fields } = await extractStockInInvoice(file, setReadNote)
+      const count = fields.lines?.length || 0
+      const fillMode = count ? 'resource' : mode
+      if (fillMode !== mode) setMode(fillMode)
+      setAsResources(count > 0)
+      applyInvoice(fields, file, text, fillMode)
+      setReadNote(
+        count
+          ? `Filled ${count} resource${count === 1 ? '' : 's'} from the file. Edit any field before saving.`
+          : 'Read the file. Fill or edit any field before saving.',
+      )
+    } catch (err) {
+      setReadNote('')
+      setError(err.message || 'Could not read this file. Try a clearer photo or PDF.')
+    } finally {
+      setReading(false)
+    }
+  }
+  */
+
   const setLine = (lineKey, field) => (e) => {
     const { value } = e.target
     setF((prev) => ({
@@ -131,7 +259,7 @@ export default function StockInDrawer({
     setError('')
   }
 
-  const lines = mode === 'quantity' ? f.lines.slice(0, 1) : f.lines
+  const lines = mode === 'quantity' && !asResources ? f.lines.slice(0, 1) : f.lines
   const listed = items.find((row) => String(row.id) === f.itemId)
   const item = detail && String(detail.id) === f.itemId ? detail : listed
   const needsVariant = !item || item.variants.length > 0
@@ -163,13 +291,14 @@ export default function StockInDrawer({
       ['invoiceDate', 'invoice date'],
       ['invoiceFile', 'invoice file'],
     ]
-    if (mode === 'resource') need.push(['name', 'resource name'], ['categoryId', 'category'])
-    else need.push(['itemId', 'resource'])
-    if (mode === 'resource' && f.categoryId === NEW) need.push(['categoryName', 'category name'])
-    if (mode !== 'resource' && f.itemId && onLoadResource && detailStatus !== 'ready') {
+    if (asResources || mode === 'resource') need.push(['categoryId', 'category'])
+    if (!asResources && mode === 'resource') need.push(['name', 'resource name'])
+    if (!asResources && mode !== 'resource') need.push(['itemId', 'resource'])
+    if ((asResources || mode === 'resource') && f.categoryId === NEW) need.push(['categoryName', 'category name'])
+    if (!asResources && mode !== 'resource' && f.itemId && onLoadResource && detailStatus !== 'ready') {
       return detailStatus === 'error' ? 'Could not load this resource. Try again.' : 'Wait for the resource details to load.'
     }
-    if (mode === 'quantity' && needsVariant) need.push(['variantId', 'variant'])
+    if (!asResources && mode === 'quantity' && needsVariant) need.push(['variantId', 'variant'])
     if (f.vendorId === NEW) need.push(['vendorName', 'vendor name'], ['vendorPhone', 'vendor phone'])
 
     const missing = need.filter(([key]) => !f[key] || !String(f[key]).trim()).map(([, label]) => label)
@@ -177,9 +306,9 @@ export default function StockInDrawer({
       ['quantity', 'quantity'],
       ['unitCost', 'unit cost'],
     ]
-    if (mode !== 'quantity') lineNeed.unshift(['name', 'name'], ['sku', 'SKU'], ['price', 'selling price'])
+    if (asResources || mode !== 'quantity') lineNeed.unshift(['name', 'name'], ['sku', 'SKU'], ['price', 'selling price'])
     lines.forEach((line, index) => {
-      const prefix = mode === 'quantity' ? '' : `variant ${index + 1} `
+      const prefix = asResources ? `resource ${index + 1} ` : mode === 'quantity' ? '' : `variant ${index + 1} `
       lineNeed.forEach(([key, label]) => {
         if (!line[key].trim()) missing.push(prefix + label)
       })
@@ -190,9 +319,9 @@ export default function StockInDrawer({
       return 'Quantity must be a whole number above 0.'
     }
     if (lines.some((line) => Number(line.unitCost) < 0)) return 'Unit cost cannot be negative.'
-    if (mode !== 'quantity' && lines.some((line) => Number(line.price) < 0)) return 'Selling price cannot be negative.'
+    if ((asResources || mode !== 'quantity') && lines.some((line) => Number(line.price) < 0)) return 'Selling price cannot be negative.'
 
-    if (mode !== 'quantity') {
+    if (asResources || mode !== 'quantity') {
       const existing = new Set(
         items.flatMap((row) => (String(row.id) === f.itemId && detail ? detail : row).variants.map((v) => String(v.sku || '').toLowerCase())),
       )
@@ -221,12 +350,12 @@ export default function StockInDrawer({
 
   function buildPayload() {
     const payload = {
-      mode,
+      mode: asResources ? 'resources' : mode,
       locationId: f.locationId,
       storageLocation: f.storageLocation.trim(),
       gstType: f.gstType,
       variants: lines.map((line) => ({
-        ...(mode === 'quantity' ? { id: f.variantId } : { name: line.name.trim(), sku: line.sku.trim(), price: Number(line.price) }),
+        ...(!asResources && mode === 'quantity' ? { id: f.variantId } : { name: line.name.trim(), sku: line.sku.trim(), price: Number(line.price) }),
         quantity: Number(line.quantity),
         unitCost: Number(line.unitCost),
       })),
@@ -240,9 +369,9 @@ export default function StockInDrawer({
           : { id: f.vendorId },
       invoice: { number: f.invoiceNumber.trim(), date: f.invoiceDate, file: f.invoiceFile },
     }
-    if (mode === 'resource') {
+    if (asResources || mode === 'resource') {
       payload.resource = {
-        name: f.name.trim(),
+        name: asResources ? '' : f.name.trim(),
         categoryId: f.categoryId === NEW ? '' : f.categoryId,
         categoryName: f.categoryId === NEW ? f.categoryName.trim() : '',
         reorderLevel: Number(f.reorderLevel) || 0,
@@ -322,6 +451,7 @@ export default function StockInDrawer({
                 }`}
                 onClick={() => {
                   setMode(id)
+                  setAsResources(false)
                   setError('')
                 }}
               >
@@ -330,15 +460,50 @@ export default function StockInDrawer({
             ))}
           </div>
 
+          {/* Upload doc or invoice is paused.
+          <section className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-2">
+            <h3 className="text-sm font-semibold text-slate-900">Upload doc or invoice</h3>
+            <p className="text-xs text-slate-600">PDF or image. Fields fill from the file and stay editable.</p>
+            <input
+              ref={invoiceInputRef}
+              className="sr-only"
+              type="file"
+              aria-label="Upload doc or invoice"
+              accept=".pdf,image/jpeg,image/png,image/webp"
+              disabled={reading || saving}
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                e.target.value = ''
+                void readInvoiceFile(file)
+              }}
+            />
+            <button
+              type="button"
+              disabled={reading || saving}
+              onClick={() => invoiceInputRef.current?.click()}
+              className="inline-flex min-h-11 items-center justify-center rounded-md border border-indigo-300 bg-white px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 sm:min-h-9"
+            >
+              {reading ? 'Reading…' : 'Upload doc or invoice'}
+            </button>
+            {readNote ? (
+              <p className="text-xs text-slate-600" role="status">
+                {readNote}
+              </p>
+            ) : null}
+          </section>
+          */}
+
           <section className="space-y-2">
             <h3 className="text-sm font-semibold text-slate-900">Resource</h3>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {mode === 'resource' ? (
+              {asResources || mode === 'resource' ? (
                 <>
+                  {asResources ? null : (
                   <label className="sm:col-span-2">
                     <span className={labelClass}>Resource name</span>
                     <input className={fieldClass} value={f.name} onChange={set('name')} />
                   </label>
+                  )}
                   <label>
                     <span className={labelClass}>Category</span>
                     <select
@@ -475,15 +640,15 @@ export default function StockInDrawer({
             </div>
           </section>
 
-          {mode !== 'quantity' ? (
+          {asResources || mode !== 'quantity' ? (
             <section className="space-y-2">
-              <h3 className="text-sm font-semibold text-slate-900">Variants ({lines.length})</h3>
+              <h3 className="text-sm font-semibold text-slate-900">{asResources ? 'Resources' : 'Variants'} ({lines.length})</h3>
               {lines.map((line, index) => (
                 <fieldset key={line.key} className="rounded-md border border-slate-200 p-2">
-                  <legend className="sr-only">Variant {index + 1}</legend>
+                  <legend className="sr-only">{asResources ? 'Resource' : 'Variant'} {index + 1}</legend>
                   <div className="mb-1 flex min-h-8 items-center justify-between">
                     <span className="text-xs font-semibold text-slate-700" aria-hidden>
-                      Variant {index + 1}
+                      {asResources ? 'Resource' : 'Variant'} {index + 1}
                     </span>
                     {lines.length > 1 ? (
                       <button
@@ -491,7 +656,7 @@ export default function StockInDrawer({
                         onClick={() => removeLine(line.key)}
                         disabled={saving}
                         className="inline-flex h-11 w-11 items-center justify-center rounded-md text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 sm:h-8 sm:w-8"
-                        aria-label={`Remove variant ${index + 1}`}
+                        aria-label={`Remove ${asResources ? 'resource' : 'variant'} ${index + 1}`}
                       >
                         <FiTrash2 className="h-4 w-4" aria-hidden />
                       </button>
@@ -499,7 +664,7 @@ export default function StockInDrawer({
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label>
-                      <span className={labelClass}>Variant name</span>
+                      <span className={labelClass}>{asResources ? 'Resource name' : 'Variant name'}</span>
                       <input
                         className={fieldClass}
                         value={line.name}
@@ -527,7 +692,7 @@ export default function StockInDrawer({
                 className="inline-flex min-h-11 w-full items-center justify-center gap-1 rounded-md border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 sm:min-h-9"
               >
                 <FiPlus className="h-3.5 w-3.5" aria-hidden />
-                Add another variant
+                {asResources ? 'Add another resource' : 'Add another variant'}
               </button>
             </section>
           ) : null}
@@ -597,7 +762,13 @@ export default function StockInDrawer({
             </div>
             <label>
               <span className={labelClass}>Invoice file (PDF or image)</span>
-              <input className={fieldClass} type="file" accept=".pdf,image/jpeg,image/png,image/webp" onChange={set('invoiceFile')} />
+              <input
+                className={fieldClass}
+                type="file"
+                accept=".pdf,image/jpeg,image/png,image/webp"
+                disabled={saving}
+                onChange={set('invoiceFile')}
+              />
             </label>
             {f.invoiceFile ? <p className="text-xs text-slate-500">Attached: {f.invoiceFile.name}</p> : null}
           </section>

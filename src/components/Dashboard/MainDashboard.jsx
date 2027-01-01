@@ -8,6 +8,7 @@ const ServiceDashboard = lazy(() => import('./ServiceDashboard'));
 const ResourcesPage = lazy(() => import('./ResourcesPage'));
 const ResourceBooking = lazy(() => import('./ResourceBooking'));
 const InventoryManagementPage = lazy(() => import('./InventoryManagementPage'));
+const UploadDocsPage = lazy(() => import('./UploadDocsPage'));
 const StaffDashboard = lazy(() => import('./StaffDashboard'));
 const StaffForHire = lazy(() => import('./StaffForHire'));
 const BookingDashboard = lazy(() => import('./BookingDashboard'));
@@ -73,7 +74,7 @@ const MainDashboard = () => {
   const [analyticsDropdown, setAnalyticsDropdown] = useState(false);
   const [selectedAnalyticsType, setSelectedAnalyticsType] = useState(null); // 'attendance-master' | 'payment-master' | 'unmapped-payments' | 'kpi' | 'wallet' | 'reminders' | 'notifications' | null
   const [resourcesDropdown, setResourcesDropdown] = useState(false);
-  const [selectedResourcesType, setSelectedResourcesType] = useState(null); // 'resources' | 'resource-booking' | 'inventory-management' | null
+  const [selectedResourcesType, setSelectedResourcesType] = useState(null); // 'resources' | 'resource-booking' | 'inventory-management' | 'upload-docs' | null
 
   useEffect(() => {
     const checkAuthStatus = () => {
@@ -210,7 +211,7 @@ const MainDashboard = () => {
       navigate(`/dashboard?section=attendance-master`, { replace: true });
     } else if (sectionParam === 'erm') {
       setSelected('emr');
-    } else if (sectionParam === 'resources' || sectionParam === 'resource-booking' || sectionParam === 'inventory-management') {
+    } else if (sectionParam === 'resources' || sectionParam === 'resource-booking' || sectionParam === 'inventory-management' || sectionParam === 'upload-docs') {
       setSelected('resources');
       setResourcesDropdown(true);
       setSelectedResourcesType(sectionParam);
@@ -252,7 +253,7 @@ const MainDashboard = () => {
       setSelectedResourcesType(null);
     } else if (selectedResourcesType === null) {
       const nextResourcesType =
-        sectionParamInUrl === 'inventory-management' || sectionParamInUrl === 'resource-booking'
+        sectionParamInUrl === 'inventory-management' || sectionParamInUrl === 'resource-booking' || sectionParamInUrl === 'upload-docs'
           ? sectionParamInUrl
           : 'resources';
       setSelectedResourcesType(nextResourcesType);
@@ -325,6 +326,7 @@ const MainDashboard = () => {
     if (selected === 'resources') {
       if (selectedResourcesType === 'inventory-management') return InventoryManagementPage;
       if (selectedResourcesType === 'resource-booking') return ResourceBooking;
+      if (selectedResourcesType === 'upload-docs') return UploadDocsPage;
       return ResourcesPage;
     }
     if (selected === 'manage-customer') {
@@ -581,6 +583,22 @@ const MainDashboard = () => {
                             }
                           >
                             Inventory Management
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelected('resources');
+                              setSelectedResourcesType('upload-docs');
+                              navigate(`/dashboard?section=upload-docs`, { replace: true });
+                            }}
+                            className={
+                              'w-full text-left px-3 py-0.5 rounded-lg text-xs focus:outline-none transition-all ' +
+                              (selectedResourcesType === 'upload-docs'
+                                ? 'font-semibold bg-indigo-50 text-indigo-700 border-l-2 border-indigo-400'
+                                : 'font-normal text-gray-600 hover:bg-gray-50')
+                            }
+                          >
+                            Import Excel docs
                           </button>
                         </div>
                       )}

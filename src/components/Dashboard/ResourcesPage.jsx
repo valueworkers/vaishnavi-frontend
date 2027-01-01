@@ -11,7 +11,6 @@ import {
   FiRefreshCw,
   FiSearch,
   FiTrash2,
-  FiUpload,
   FiX,
 } from 'react-icons/fi'
 import {
@@ -31,7 +30,6 @@ import ConfirmDialog from '../wix-ui/ConfirmDialog'
 import Modal from '../wix-ui/Modal'
 import { EmptyState, ErrorState } from '../wix-ui/PageState'
 import CatalogResourcesPage from './CatalogResourcesPage'
-import ResourceExcelImportModal from './ResourceExcelImportModal'
 
 const EMPTY_FORM = {
   name: '',
@@ -400,21 +398,14 @@ function variantStockText(v) {
   return '—'
 }
 
-// shortcut: low stock is 5 or fewer until the catalog has its own threshold.
-const LOW_STOCK_AT = 5
-
-function variantStockLine(v) {
-  const qty = v?.stockQuantity != null && v.stockQuantity !== '' ? Number(v.stockQuantity) : null
-  if (qty != null && Number.isFinite(qty)) {
-    const status = qty <= 0 ? 'Out of stock' : qty <= LOW_STOCK_AT ? 'Low stock' : 'In stock'
-    return `${qty} - ${status}`
-  }
-  if (v?.inStock === false) return 'Out of stock'
-  if (v?.inStock === true) return 'In stock'
-  return '—'
+function variantStockNumber(v) {
+  if (v?.stockQuantity == null || v.stockQuantity === '') return '—'
+  const qty = Number(v.stockQuantity)
+  return Number.isFinite(qty) ? String(qty) : String(v.stockQuantity)
 }
 
 const VARIANT_COLUMNS = [
+  { id: 'resource', label: 'Resource' },
   { id: 'variant', label: 'Variant' },
   { id: 'stock', label: 'Stock' },
   { id: 'price', label: 'Price' },
@@ -434,9 +425,10 @@ function reorderVariantColumns(order, fromId, toId) {
   return next
 }
 
-function variantCell(v, colId) {
+function variantCell(v, colId, resourceName) {
+  if (colId === 'resource') return resourceName || '—'
   if (colId === 'variant') return variantLabel(v)
-  if (colId === 'stock') return variantStockLine(v)
+  if (colId === 'stock') return variantStockNumber(v)
   if (colId === 'price') return formatMoney(v.price)
   if (colId === 'compareAt') return v.compareAtPrice ? formatMoney(v.compareAtPrice) : '—'
   if (colId === 'avgBuy') return v.averageBuyingPrice ? formatMoney(v.averageBuyingPrice) : '—'
@@ -444,7 +436,7 @@ function variantCell(v, colId) {
   return '—'
 }
 
-function WixVariantDetails({ detail }) {
+function WixVariantDetails({ detail, resourceName }) {
   const variants = Array.isArray(detail?.variants) ? detail.variants : []
   const [columnOrder, setColumnOrder] = useState(VARIANT_COLUMN_IDS)
   const [dragColId, setDragColId] = useState(null)
@@ -497,9 +489,9 @@ function WixVariantDetails({ detail }) {
                 {columnOrder.map((colId) => (
                   <td
                     key={colId}
-                    className={`px-2 py-1.5 ${colId === 'variant' ? 'font-medium text-slate-900' : ''}`}
+                    className={`px-2 py-1.5 ${colId === 'resource' || colId === 'variant' ? 'font-medium text-slate-900' : ''}`}
                   >
-                    {variantCell(v, colId)}
+                    {variantCell(v, colId, resourceName)}
                   </td>
                 ))}
               </tr>
@@ -516,8 +508,7 @@ export default function ResourcesPage({ toolbarHost = null }) {
   const categoryFilterId = useId()
 
   const [catalogSource, setCatalogSource] = useState('wix')
-  const [importOpen, setImportOpen] = useState(false)
-  const [catalogReload, setCatalogReload] = useState(0)
+  const [catalogReload] = useState(0)
   const [products, setProducts] = useState([])
   const [categories, setCategories] = useState([])
   const [allProductsId, setAllProductsId] = useState(null)
@@ -1198,7 +1189,7 @@ export default function ResourcesPage({ toolbarHost = null }) {
                   Loading variants…
                 </div>
               ) : expandedDetail?.variants?.length ? (
-                <WixVariantDetails detail={expandedDetail} />
+                <WixVariantDetails detail={expandedDetail} resourceName={product.name} />
               ) : (
                 <p className="text-xs text-slate-500">No variant details.</p>
               )}
@@ -1236,14 +1227,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
           )
         })}
       </div>
-      <button
-        type="button"
-        onClick={() => setImportOpen(true)}
-        className={btnSecondary}
-      >
-        <FiUpload className="h-3.5 w-3.5" aria-hidden />
-        Import Excel
-      </button>
       {isWix ? (
         <>
           <button
@@ -1482,7 +1465,7 @@ export default function ResourcesPage({ toolbarHost = null }) {
                       {expandLoading ? (
                         'Loading…'
                       ) : expandedDetail?.variants?.length ? (
-                        <WixVariantDetails detail={expandedDetail} />
+                        <WixVariantDetails detail={expandedDetail} resourceName={product.name} />
                       ) : (
                         <p>No variant details.</p>
                       )}
@@ -1744,21 +1727,22 @@ export default function ResourcesPage({ toolbarHost = null }) {
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <input
+          <label>
+            <span className={labelClass}>Visible</span>
+            <select
               id="res-visible"
-              type="checkbox"
-              checked={form.visible}
-              onChange={(e) => setForm((p) => ({ ...p, visible: e.target.checked }))}
-              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <label htmlFor="res-visible" className="text-xs text-slate-700">
-              Visible
-              <span className="mt-0.5 block text-[11px] font-normal text-slate-500">
-                Checked shows this product in the Wix store. Unchecked hides it from customers.
-              </span>
-            </label>
-          </div>
+              className={fieldClass}
+              value={form.visible ? 'true' : 'false'}
+              onChange={(e) => setForm((p) => ({ ...p, visible: e.target.value === 'true' }))}
+              disabled={saving}
+            >
+              <option value="true">True</option>
+              <option value="false">False</option>
+            </select>
+            <span className="mt-0.5 block text-[11px] font-normal text-slate-500">
+              True shows this product in the Wix store. False hides it from customers.
+            </span>
+          </label>
           <div className="flex items-center justify-between rounded-lg border border-stone-200 px-3 py-2">
             <div>
               <p className="text-xs font-semibold text-slate-800">Has options</p>
@@ -2044,15 +2028,6 @@ export default function ResourcesPage({ toolbarHost = null }) {
         title="Remove variant"
         message="Remove this variant from the product?"
         confirmLabel="Remove"
-      />
-      <ResourceExcelImportModal
-        open={importOpen}
-        onClose={() => setImportOpen(false)}
-        labelledBy="resources-import-excel-title"
-        onImported={async (summary) => {
-          setBanner({ type: 'success', text: summary })
-          setCatalogReload((n) => n + 1)
-        }}
       />
     </div>
   )

@@ -91,6 +91,26 @@ function normalizeVariant(v) {
 function normalizeResource(r) {
   if (!r) return null
   const variants = Array.isArray(r.variants) ? r.variants.map(normalizeVariant).filter(Boolean) : []
+  const hasVariants = variants.length > 0 || Boolean(r.has_variants ?? r.hasVariants)
+  const resourceAvailable = Number(r.available_quantity ?? r.availableQuantity) || 0
+  const resourceTotal = Number(r.total_quantity ?? r.totalQuantity) || 0
+  const holder =
+    variants.find((variant) => {
+      const type = String(variant.option_values?.Type || '').trim().toLowerCase()
+      return !type || type === 'default'
+    }) || (variants.length === 1 ? variants[0] : null)
+  if (holder) {
+    const otherAvailable = variants.reduce((sum, variant) => sum + (variant === holder ? 0 : Number(variant.availableQuantity) || 0), 0)
+    const otherTotal = variants.reduce((sum, variant) => sum + (variant === holder ? 0 : Number(variant.totalQuantity) || 0), 0)
+    if ((Number(holder.availableQuantity) || 0) === 0 && resourceAvailable > otherAvailable) {
+      holder.availableQuantity = resourceAvailable - otherAvailable
+      holder.available_quantity = holder.availableQuantity
+    }
+    if ((Number(holder.totalQuantity) || 0) === 0 && resourceTotal > otherTotal) {
+      holder.totalQuantity = resourceTotal - otherTotal
+      holder.total_quantity = holder.totalQuantity
+    }
+  }
   const prices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n))
   const rent = r.rent_price_per_unit_per_day
   const photo = Array.isArray(r.photos) ? r.photos.find((p) => p.is_primary) || r.photos[0] : null
@@ -103,12 +123,15 @@ function normalizeResource(r) {
   const listed = Array.isArray(r.venues) ? r.venues[0] : null
   const venue = r.venue ?? (listed && typeof listed === 'object' ? listed.id : listed) ?? null
   const venueName = r.venue_name || (listed && typeof listed === 'object' ? listed.name : '') || ''
+  const categoryName = typeof r.category === 'string' ? r.category : r.category?.name || ''
   return {
     ...r,
     id: r.id,
     name: r.name || r.title || `Resource ${r.id}`,
     brand: r.brand || '',
-    category: r.category || '',
+    category: categoryName,
+    categoryId: r.categoryId ?? r.category_id ?? r.category?.id ?? null,
+    reorderLevel: Number(r.reorderLevel ?? r.reorder_level) || 0,
     description: r.description || '',
     address: r.address || '',
     venue,
@@ -119,7 +142,8 @@ function normalizeResource(r) {
     price,
     priceMax: prices.length > 1 ? Math.max(...prices) : '',
     isActive: r.is_active !== false && r.is_deleted !== true,
-    hasVariants: Boolean(r.has_variants) || variants.length > 0,
+    visible: typeof r.visible === 'boolean' ? r.visible : r.is_active !== false && r.is_deleted !== true,
+    hasVariants,
     variants,
     tags: Array.isArray(r.tags) ? r.tags : [],
     photos: Array.isArray(r.photos) ? r.photos : [],
@@ -392,9 +416,16 @@ export async function deleteCatalogResource(id) {
 }
 
 async function blobErrorText(blob) {
-  if (!(blob instanceof Blob)) return ''
   try {
-    const text = await blob.text()
+    const text =
+      blob instanceof Blob
+        ? await blob.text()
+        : blob instanceof ArrayBuffer
+          ? new TextDecoder().decode(blob)
+          : typeof blob === 'string'
+            ? blob
+            : ''
+    if (!text) return ''
     const json = JSON.parse(text)
     return (
       (typeof json?.detail === 'string' && json.detail) ||
@@ -420,33 +451,95 @@ function filenameFromDisposition(header, fallback) {
   return (plain?.[1] || fallback).trim()
 }
 
-/** GET /api/catalog/resources/bulk-import-template/ — Excel template download. */
-export async function downloadCatalogResourcesBulkImportTemplate() {
+function bytesFrom(data) {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  return null
+}
+
+function isExcelBytes(bytes) {
+  if (!bytes || bytes.length < 2) return false
+  const zip = bytes[0] === 0x50 && bytes[1] === 0x4b
+  const ole = bytes[0] === 0xd0 && bytes[1] === 0xcf
+  return zip || ole
+}
+
+function saveExcelBytes(bytes, filename) {
+  const blob = new Blob([bytes], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function decodeBase64Excel(value) {
+  const raw = String(value || '').replace(/^data:.*base64,/, '').trim()
+  if (!raw) return null
   try {
-    const response = await axios.get(`${base()}/api/catalog/resources/bulk-import-template/`, {
-      headers: authHeaders({
-        Accept: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      }),
-      responseType: 'blob',
-    })
-    const blob = response.data
-    const type = String(blob?.type || response.headers?.['content-type'] || '')
-    if (type.includes('application/json')) {
-      const message = await blobErrorText(blob)
-      throw new Error(message || 'Could not download the import template.')
+    const binary = atob(raw)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    return isExcelBytes(bytes) ? bytes : null
+  } catch {
+    return null
+  }
+}
+
+function excelFromJson(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  const candidates = [payload.file, payload.content, payload.data, payload.template, payload.workbook, payload.base64]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const bytes = decodeBase64Excel(candidate)
+      if (bytes) return bytes
     }
-    const filename = filenameFromDisposition(
-      response.headers?.['content-disposition'],
-      'resource-bulk-import-template.xlsx'
-    )
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    URL.revokeObjectURL(url)
+  }
+  return null
+}
+
+function jsonFileUrl(payload) {
+  if (!payload || typeof payload !== 'object') return ''
+  const value = payload.url || payload.file_url || payload.download_url || payload.template_url
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+async function downloadXlsxTemplate(path, fallbackName, accept) {
+  try {
+    const response = await axios.get(`${base()}${path}`, {
+      headers: authHeaders({ Accept: accept }),
+      responseType: 'arraybuffer',
+    })
+    let bytes = bytesFrom(response.data)
+    if (!isExcelBytes(bytes)) {
+      const text = bytes ? new TextDecoder().decode(bytes) : ''
+      let payload = null
+      try {
+        payload = text ? JSON.parse(text) : null
+      } catch {
+        payload = null
+      }
+      bytes = excelFromJson(payload)
+      const fileUrl = jsonFileUrl(payload)
+      if (!bytes && fileUrl) {
+        const fileResponse = await axios.get(fileUrl, {
+          headers: authHeaders({ Accept: accept }),
+          responseType: 'arraybuffer',
+        })
+        bytes = bytesFrom(fileResponse.data)
+      }
+      if (!isExcelBytes(bytes)) {
+        const message = await blobErrorText(response.data)
+        throw new Error(message || 'Could not download the import template.')
+      }
+    }
+    const filename = filenameFromDisposition(response.headers?.['content-disposition'], fallbackName)
+    saveExcelBytes(bytes, filename)
   } catch (err) {
     const blobMessage = await blobErrorText(err?.response?.data)
     if (blobMessage) {
@@ -456,6 +549,46 @@ export async function downloadCatalogResourcesBulkImportTemplate() {
     }
     throw err
   }
+}
+
+/** GET /api/catalog/resources/bulk-import-template/ — Excel template download. */
+export async function downloadCatalogResourcesBulkImportTemplate() {
+  await downloadXlsxTemplate(
+    '/api/catalog/resources/bulk-import-template/',
+    'resource-bulk-import-template.xlsx',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, */*'
+  )
+}
+
+/** GET /api/billing/patient-resources/bulk-import-template/ — Daily Detailed Info Excel template. */
+export async function downloadPatientResourcesBulkImportTemplate() {
+  await downloadXlsxTemplate(
+    '/api/billing/patient-resources/bulk-import-template/',
+    'daily-patient-resource-import-template.xlsx',
+    'application/json'
+  )
+}
+
+/** POST /api/billing/patient-resources/bulk-import/ — JSON array of daily mapping rows. */
+export async function importPatientResourcesJson(rows) {
+  if (!Array.isArray(rows) || !rows.length) {
+    throw new Error('Add at least one daily mapping row before importing.')
+  }
+  const { data } = await axios.post(`${base()}/api/billing/patient-resources/bulk-import/`, rows, {
+    headers: authHeaders({ Accept: 'application/json', 'Content-Type': 'application/json' }),
+  })
+  return data
+}
+
+/** POST /api/catalog/resources/bulk-import/ — JSON array of products built from the edited preview. */
+export async function importCatalogResourcesJson(products) {
+  if (!Array.isArray(products) || !products.length) {
+    throw new Error('Add at least one product row before importing.')
+  }
+  const { data } = await axios.post(`${base()}/api/catalog/resources/bulk-import/`, products, {
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+  })
+  return data
 }
 
 /**
@@ -582,6 +715,7 @@ export function buildCatalogResourceBody({
   service = null,
   variants = [],
   isActive = true,
+  visible = isActive,
 }) {
   return {
     name: String(name || '').trim(),
@@ -596,6 +730,7 @@ export function buildCatalogResourceBody({
     venue,
     service,
     is_active: isActive,
+    visible: visible !== false,
     variants: (variants || []).map((v) => ({
       ...(v.id ? { id: v.id } : {}),
       ...(v.sku ? { sku: v.sku } : {}),

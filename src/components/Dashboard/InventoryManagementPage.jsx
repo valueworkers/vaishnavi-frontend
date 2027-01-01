@@ -47,14 +47,18 @@ function toInventoryRow(resource) {
           name: itemName(variant),
           sku: variant.sku || '',
           quantity: Number(variant.availableQuantity) || 0,
-        }))
+        })).map((item, _, items) => (
+          items.length === 1 && item.quantity === 0 && Number(resource.availableQuantity) > 0
+            ? { ...item, quantity: Number(resource.availableQuantity) || 0 }
+            : item
+        ))
       : [
           {
             ...place,
             id: `resource-${resource.id}`,
             variantId: '',
             name: resource.name,
-            sku: '',
+            sku: resource.sku || '',
             quantity: Number(resource.availableQuantity) || 0,
           },
         ],
@@ -507,7 +511,7 @@ export default function InventoryManagementPage() {
         vendor = await createVendor(payload.vendor)
         setVendors((prev) => [...prev, vendor].sort((a, b) => compareText(a.name, b.name)))
       }
-      if (payload.mode === 'resource') {
+      if (payload.mode === 'resource' || payload.mode === 'resources') {
         let category =
           categories.find((row) => row.id === payload.resource.categoryId) ||
           categories.find((row) => row.name.toLowerCase() === String(payload.resource.categoryName || '').toLowerCase())
@@ -516,17 +520,20 @@ export default function InventoryManagementPage() {
           setCategories((prev) => [...prev, category].sort((a, b) => compareText(a.name, b.name)))
         }
         if (!category?.id) throw new Error('Choose a category.')
-        created = await createCatalogResource({
-          ...buildCatalogResourceBody({
-            name: payload.resource.name,
-            category: category?.name,
-            venue: Number(payload.locationId),
-          }),
-          variants: payload.variants.map(newVariantBody),
-          categoryId: category?.id,
-          reorderLevel: payload.resource.reorderLevel,
-        })
-        resourceId = String(created.id)
+        payload.category = category
+        if (payload.mode === 'resource') {
+          created = await createCatalogResource({
+            ...buildCatalogResourceBody({
+              name: payload.resource.name,
+              category: category?.name,
+              venue: Number(payload.locationId),
+            }),
+            variants: payload.variants.map(newVariantBody),
+            categoryId: category?.id,
+            reorderLevel: payload.resource.reorderLevel,
+          })
+          resourceId = String(created.id)
+        }
       }
     } catch (err) {
       console.error('Stock in failed', err)
@@ -543,7 +550,30 @@ export default function InventoryManagementPage() {
     for (const line of payload.variants) {
       try {
         let variantId = line.id
-        if (created) {
+        if (payload.mode === 'resources') {
+          const made = await createCatalogResource({
+            ...buildCatalogResourceBody({
+              name: line.name,
+              category: payload.category?.name,
+              venue: Number(payload.locationId),
+              rentPrice: line.price,
+            }),
+            variants: [newVariantBody(line)],
+            sku: line.sku,
+            categoryId: payload.category?.id,
+            reorderLevel: payload.resource.reorderLevel,
+          })
+          resourceId = String(made.id)
+          const stored = made.variants?.length ? made : await getCatalogResource(made.id)
+          variantId =
+            stored.variants.find((row) => String(row.sku || '').toLowerCase() === line.sku.toLowerCase())?.id ||
+            stored.variants[0]?.id ||
+            ''
+          if (!variantId) throw new Error('The new resource variant was not created')
+          wrote = true
+          const row = toInventoryRow(made)
+          setRows((prev) => (prev.some((r) => r.id === row.id) ? prev.map((r) => (r.id === row.id ? row : r)) : [...prev, row]))
+        } else if (created) {
           variantId = created.variants.find((row) => String(row.sku || '').toLowerCase() === line.sku.toLowerCase())?.id
           if (!variantId) throw new Error('The new variant was not in the response')
         } else if (payload.mode === 'variant') {
@@ -552,7 +582,7 @@ export default function InventoryManagementPage() {
         }
         await receiveStock({
           resourceId,
-          variantId,
+          variantId: variantId || undefined,
           invoiceFile: payload.invoice.file,
           receipt: {
             venue_id: payload.locationId,
@@ -581,6 +611,13 @@ export default function InventoryManagementPage() {
     const warnings = failed.length
       ? [`Stock was not added for ${failed.join(', ')}. ${reason} Use Add quantity for anything already in the list.`]
       : []
+    if (payload.mode === 'resources') {
+      if (sent.length) setSavedText(`Stock added to ${sent.length} resource${sent.length === 1 ? '' : 's'}.`)
+      setWarnText(warnings.join(' '))
+      setMatchesAttempt((n) => n + 1)
+      retryRows()
+      return
+    }
     const fresh = await getCatalogResource(resourceId).catch((err) => {
       console.error('Resource reload failed', err)
       return null

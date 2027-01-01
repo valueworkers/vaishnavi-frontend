@@ -67,26 +67,13 @@ function catalogVariantStock(variant) {
   return '—'
 }
 
-// shortcut: low stock is 5 or fewer until the catalog has its own threshold.
-function catalogVariantStockLine(variant) {
-  const raw = variant?.availableQuantity ?? variant?.available_quantity ?? variant?.totalQuantity ?? variant?.total_quantity
-  const qty = raw != null && raw !== '' ? Number(raw) : null
-  if (qty == null || !Number.isFinite(qty)) return '—'
-  const status = qty <= 0 ? 'Out of stock' : qty <= 5 ? 'Low stock' : 'In stock'
-  return `${qty} - ${status}`
-}
-
-function catalogAverageBuyingPrice(variant) {
-  return (
-    variant?.averageBuyingPrice ??
-    variant?.average_buying_price ??
-    variant?.buying_price ??
-    variant?.cost ??
-    ''
-  )
+function catalogAverageBuyingPrice(resource) {
+  const value = resource?.price_trend?.previous_month_avg ?? resource?.priceTrend?.previous_month_avg
+  return value == null || value === '' ? '' : value
 }
 
 const CATALOG_VARIANT_COLUMNS = [
+  { id: 'resource', label: 'Resource' },
   { id: 'variant', label: 'Variant' },
   { id: 'stock', label: 'Stock' },
   { id: 'price', label: 'Price' },
@@ -122,6 +109,7 @@ const CATALOG_COLUMNS = [
   { id: 'variants_count', label: 'Variants' },
   { id: 'venue_name', label: 'Venue' },
   { id: 'service_name', label: 'Service' },
+  { id: 'visible', label: 'Visible' },
   { id: 'is_active', label: 'Active' },
   { id: 'created_at', label: 'Created' },
   { id: 'updated_at', label: 'Updated' },
@@ -254,11 +242,13 @@ function cellText(row, colId) {
     case 'total_quantity':
       return String(row.totalQuantity ?? 0)
     case 'variants_count':
-      return String(row.variants?.length || (row.hasVariants ? 'Yes' : 0))
+      return String(row.hasVariants ? row.variants?.length || 'Yes' : 0)
     case 'venue_name':
       return row.venue_name || row.venue?.name || '—'
     case 'service_name':
       return row.service_name || row.service?.name || '—'
+    case 'visible':
+      return row.visible === false ? 'False' : 'True'
     case 'is_active':
       return row.isActive ? 'Yes' : 'No'
     case 'created_at':
@@ -659,7 +649,7 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
       return (
         <div className="min-w-0">
           <p className="font-semibold text-slate-900">{row.name}</p>
-          {row.hasVariants || row.variants?.length ? (
+          {row.hasVariants ? (
             <button
               type="button"
               onClick={() => toggleExpand(row)}
@@ -688,6 +678,18 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
             <span className="text-[10px] text-slate-500">+{tags.length - 4}</span>
           ) : null}
         </div>
+      )
+    }
+    if (colId === 'visible') {
+      const shown = row.visible !== false
+      return (
+        <span
+          className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+            shown ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-slate-600'
+          }`}
+        >
+          {shown ? 'True' : 'False'}
+        </span>
       )
     }
     if (colId === 'is_active') {
@@ -824,7 +826,7 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
           description={
             q || activeFilter !== 'all'
               ? 'Try another search or Active filter (Active, Inactive, or All).'
-              : 'Use Import Excel to add resources.'
+              : 'Open Import Excel docs to import resources.'
           }
           actionLabel={activeFilter !== 'all' ? 'Show all' : ''}
           onAction={() => setActiveFilter('all')}
@@ -1034,10 +1036,11 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
                                       <tbody>
                                         {expandedVariants.map((v, idx) => {
                                           const compare = v.compareAtPrice ?? v.compare_at_price
-                                          const avgBuy = catalogAverageBuyingPrice(v)
+                                          const avgBuy = catalogAverageBuyingPrice(row)
                                           const cell = {
+                                            resource: row.name || '—',
                                             variant: catalogVariantLabel(v),
-                                            stock: catalogVariantStockLine(v),
+                                            stock: catalogVariantStock(v),
                                             price: formatMoney(v.price),
                                             compareAt: compare ? formatMoney(compare) : '—',
                                             avgBuy: avgBuy !== '' && avgBuy != null ? formatMoney(avgBuy) : '—',
@@ -1050,7 +1053,7 @@ export default function CatalogResourcesPage({ headerActions = null, reloadToken
                                                 <td
                                                   key={colId}
                                                   className={`w-px whitespace-nowrap px-2 py-1.5 ${
-                                                    colId === 'variant' ? 'font-medium text-slate-900' : ''
+                                                    colId === 'resource' || colId === 'variant' ? 'font-medium text-slate-900' : ''
                                                   }`}
                                                 >
                                                   {cell[colId] || '—'}

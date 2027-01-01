@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import axios from 'axios'
 import * as XLSX from 'xlsx'
-import { FiArrowLeft, FiLoader, FiPlus, FiSearch, FiTrash2, FiUpload, FiX } from 'react-icons/fi'
+import { FiArrowLeft, FiLoader, FiPlus, FiSearch, FiTrash2, FiX } from 'react-icons/fi'
 import { FaWhatsapp } from 'react-icons/fa'
 import {
   createPatientResource,
@@ -15,8 +15,6 @@ import {
   sendResourceInvoiceWhatsApp,
   getBillingPatient,
   getResourceInvoice,
-  downloadCatalogResourcesBulkImportTemplate,
-  importCatalogResourcesBulk,
   listCatalogResourcesDropdown,
   listPatientResources,
   listResourceVariants,
@@ -175,17 +173,6 @@ const EMPTY_MAP = {
 
 const DAILY_LS_ORDER = 'resourceBooking_daily_columnOrder'
 const DAILY_LS_VIS = 'resourceBooking_daily_columnVisibility'
-
-const IMPORT_EXCEL_ACCEPT =
-  '.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'
-
-function isResourceImportExcelFile(file) {
-  if (!file) return false
-  const name = String(file.name || '').toLowerCase()
-  const type = String(file.type || '')
-  if (/\.(xlsx|xls)$/i.test(name)) return true
-  return type.includes('sheet') || type.includes('excel') || type === 'application/vnd.ms-excel'
-}
 
 /** Patient-resources list columns (API fields + actions). */
 const DAILY_COLUMNS = [
@@ -672,13 +659,6 @@ export default function ResourceBooking({ toolbarHost = null }) {
   const [whatsAppFile, setWhatsAppFile] = useState(null)
   const [preparingInvoiceWhatsApp, setPreparingInvoiceWhatsApp] = useState(false)
   const selectedDailyIdRef = useRef(null)
-  const [importOpen, setImportOpen] = useState(false)
-  const [importFile, setImportFile] = useState(null)
-  const [importError, setImportError] = useState('')
-  const [importInfo, setImportInfo] = useState('')
-  const [importing, setImporting] = useState(false)
-  const [downloadingTemplate, setDownloadingTemplate] = useState(false)
-  const importFileRef = useRef(null)
   const dailyChooserRef = useRef(null)
   const summaryChooserRef = useRef(null)
   const summaryMenuRef = useRef(null)
@@ -1212,84 +1192,6 @@ export default function ResourceBooking({ toolbarHost = null }) {
       setDailyExportError(e?.message || 'Unable to export Excel file.')
     }
   }, [dailyExportColumnIds, dailyRows, filterDate])
-
-  const openImportModal = useCallback(() => {
-    setImportFile(null)
-    setImportError('')
-    setImportInfo('')
-    if (importFileRef.current) importFileRef.current.value = ''
-    setImportOpen(true)
-  }, [])
-
-  const closeImportModal = useCallback(() => {
-    if (importing) return
-    setImportOpen(false)
-    setImportFile(null)
-    setImportError('')
-    setImportInfo('')
-    if (importFileRef.current) importFileRef.current.value = ''
-  }, [importing])
-
-  const onImportFilePick = useCallback((e) => {
-    const next = e.target.files?.[0] || null
-    setImportError('')
-    setImportInfo('')
-    if (!next) {
-      setImportFile(null)
-      return
-    }
-    if (!isResourceImportExcelFile(next)) {
-      setImportFile(null)
-      setImportError('Please choose an Excel file (.xlsx or .xls).')
-      e.target.value = ''
-      return
-    }
-    setImportFile(next)
-  }, [])
-
-  const onDownloadImportTemplate = useCallback(async () => {
-    setDownloadingTemplate(true)
-    setImportError('')
-    try {
-      await downloadCatalogResourcesBulkImportTemplate()
-    } catch (err) {
-      setImportError(friendlyCareResourcesError(err, 'Unable to download the template. Please try again.'))
-    } finally {
-      setDownloadingTemplate(false)
-    }
-  }, [])
-
-  const onImportExcel = useCallback(async () => {
-    if (!importFile) {
-      setImportError('Choose an Excel file to import.')
-      return
-    }
-    setImporting(true)
-    setImportError('')
-    setImportInfo('')
-    try {
-      const data = await importCatalogResourcesBulk({
-        file: importFile,
-        importUsage: true,
-        dryRun: false,
-      })
-      const created = data?.created ?? data?.imported ?? data?.success_count
-      const failed = data?.failed ?? data?.error_count
-      const summary =
-        created != null || failed != null
-          ? `Imported ${created ?? 0} row(s)${failed ? `, ${failed} failed` : ''}.`
-          : 'Excel import completed.'
-      setBanner({ type: 'success', text: summary })
-      setImportOpen(false)
-      setImportFile(null)
-      if (importFileRef.current) importFileRef.current.value = ''
-      await loadMapsForDate(filterDate)
-    } catch (err) {
-      setImportError(friendlyCareResourcesError(err, 'Could not import the Excel file.'))
-    } finally {
-      setImporting(false)
-    }
-  }, [importFile, filterDate, loadMapsForDate])
 
   const searchPatients = useCallback(async (q) => {
     setPatientSearch(q)
@@ -2510,14 +2412,6 @@ export default function ResourceBooking({ toolbarHost = null }) {
                   <FaWhatsapp className="h-3.5 w-3.5" aria-hidden />
                 )}
                 WhatsApp
-              </button>
-              <button
-                type="button"
-                onClick={openImportModal}
-                className={`${toolbarAction} border border-slate-300 bg-white text-slate-700 hover:bg-slate-50`}
-              >
-                <FiUpload className="h-3.5 w-3.5" aria-hidden />
-                Import Excel
               </button>
               <button
                 type="button"
@@ -3967,83 +3861,6 @@ export default function ResourceBooking({ toolbarHost = null }) {
           </div>
         )
         : null}
-
-      <Modal
-        open={importOpen}
-        onClose={closeImportModal}
-        title="Import from Excel"
-        description="Download the catalog template, fill daily resource usage, then upload the Excel file."
-        labelledBy="rb-import-excel-title"
-        footer={
-          <>
-            <button type="button" className={btnSecondary} onClick={closeImportModal} disabled={importing}>
-              Close
-            </button>
-            <button
-              type="button"
-              className={`${btnPrimary} inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50`}
-              onClick={onImportExcel}
-              disabled={!importFile || importing}
-            >
-              {importing ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <FiUpload className="h-3.5 w-3.5" aria-hidden />}
-              {importing ? 'Importing…' : 'Import'}
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2">
-            <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
-              Required columns
-            </p>
-            <ul className="space-y-0.5 text-[11px] leading-snug text-slate-600">
-              <li>• Download the template first and keep its column headers</li>
-              <li>• Resource / Variant IDs must be integer catalog PKs (not Wix UUIDs)</li>
-              <li>• Imported rows appear in Daily Detailed Info after a successful upload</li>
-            </ul>
-          </div>
-          <button
-            type="button"
-            onClick={onDownloadImportTemplate}
-            disabled={downloadingTemplate || importing}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {downloadingTemplate ? <FiLoader className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
-            {downloadingTemplate ? 'Downloading…' : 'Download Excel template'}
-          </button>
-          <div>
-            <label htmlFor="rb-import-excel-file" className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-slate-600">
-              Upload file
-            </label>
-            <input
-              ref={importFileRef}
-              id="rb-import-excel-file"
-              type="file"
-              accept={IMPORT_EXCEL_ACCEPT}
-              onChange={onImportFilePick}
-              disabled={importing}
-              className="block w-full cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 file:mr-2 file:rounded file:border-0 file:bg-indigo-600 file:px-2 file:py-1 file:text-[11px] file:font-semibold file:text-white hover:file:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            {importFile ? (
-              <p className="mt-1 truncate text-[11px] text-slate-600" title={importFile.name}>
-                Selected: {importFile.name}
-              </p>
-            ) : (
-              <p className="mt-1 text-[11px] text-slate-500">Accepts .xlsx or .xls.</p>
-            )}
-          </div>
-          {importError ? (
-            <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2" role="alert">
-              <p className="text-xs font-medium text-rose-700">{importError}</p>
-            </div>
-          ) : null}
-          {importInfo ? (
-            <div className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-2" role="status">
-              <p className="text-xs font-medium text-blue-800">{importInfo}</p>
-            </div>
-          ) : null}
-        </div>
-      </Modal>
 
       <Modal
         open={pdfOpen}

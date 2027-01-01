@@ -16,6 +16,7 @@
     "@tailwindcss/vite": "^4.1.17",
     "axios": "^1.13.2",
     "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
     "razorpay": "^2.9.6",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

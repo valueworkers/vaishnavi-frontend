@@ -34,6 +34,7 @@ const FIELD_LABELS = {
   tags: 'Tags (comma)',
   address: 'Address / warehouse',
   description: 'Description',
+  visible: 'Visible',
 }
 const VARIANT_FIELDS = [
   { key: 'type', label: 'Type', placeholder: 'e.g. Latex - Blue' },
@@ -64,6 +65,7 @@ const blankForm = () => ({
   tags: '',
   address: '',
   description: '',
+  visible: true,
   variants: [],
 })
 
@@ -79,6 +81,7 @@ const toForm = (resource) => ({
   tags: resource.tags.join(', '),
   address: text(resource.address),
   description: text(resource.description),
+  visible: resource.visible !== false,
   variants: resource.variants.map((variant) => ({
     key: nextKey(),
     id: variant.id,
@@ -100,6 +103,7 @@ async function loadResource(id) {
 function same(key, a, b) {
   if (NUMBER_KEYS.includes(key)) return Number(a) === Number(b)
   if (key === 'tags') return parseTags(a).join() === parseTags(b).join()
+  if (key === 'visible') return Boolean(a) === Boolean(b)
   return a.trim() === b.trim()
 }
 
@@ -135,7 +139,10 @@ function validate(form, lines, resource, takenSkus) {
   return ''
 }
 
+const variantName = (line) => [line.type.trim(), line.pack.trim()].filter(Boolean).join(' / ') || 'Default'
+
 const newVariantBody = (line) => ({
+  name: variantName(line),
   option_values: { Type: line.type, Quantity: line.pack },
   ...(line.sku.trim() ? { sku: line.sku.trim() } : {}),
   price: money2(line.price),
@@ -161,7 +168,10 @@ function resourcePatch(form, keys) {
     else if (key === 'reorderLevel') patch.reorderLevel = Number(form.reorderLevel)
     else if (key === 'rentPrice') patch.rent_price_per_unit_per_day = money2(form.rentPrice)
     else if (key === 'tags') patch.tags = parseTags(form.tags)
-    else patch[key] = form[key].trim()
+    else if (key === 'visible') {
+      patch.visible = form.visible
+      patch.is_active = form.visible
+    } else patch[key] = form[key].trim()
   })
   return patch
 }
@@ -170,7 +180,14 @@ function saveError(err) {
   const status = err?.response?.status
   if (status === 401) return 'Your login has expired. Sign in again, then save.'
   if (status === 403) return 'You do not have permission to change resources.'
-  if (status === 400) return 'The server did not accept these changes. Check the SKU, category, and numbers, then save again.'
+  if (status === 400) {
+    const data = err?.response?.data
+    if (data?.sku) return 'Enter a SKU for the new variant, then save again.'
+    if (data?.name) return 'The variant needs a name. Check the type and pack, then save again.'
+    if (data?.option_values) return 'Check the variant type and pack, then save again.'
+    if (data?.price || data?.compare_at_price) return 'Check the variant price and compare-at price, then save again.'
+    return 'The server did not accept these changes. Check the SKU, category, and numbers, then save again.'
+  }
   return 'Could not save everything. Check your connection and save again.'
 }
 
@@ -332,6 +349,8 @@ export default function CatalogResourceFormModal({ resourceId = null, categories
             rentPrice: form.rentPrice,
             tags: parseTags(form.tags),
             venue: form.venueId ? Number(form.venueId) : null,
+            isActive: form.visible,
+            visible: form.visible,
           }),
           variants: lines.map(newVariantBody),
           reorderLevel: Number(form.reorderLevel),
@@ -343,9 +362,17 @@ export default function CatalogResourceFormModal({ resourceId = null, categories
           await deleteResourceVariant(resource.id, variant.id)
           wrote = true
         }
+        let placeholder = resource.defaultVariant
         for (const line of lines) {
           if (!line.id) {
-            const created = await createResourceVariant(resource.id, newVariantBody(line))
+            const body = newVariantBody(line)
+            const created = placeholder
+              ? await updateResourceVariant(resource.id, placeholder.id, {
+                  ...body,
+                  option_values: { ...placeholder.option_values, Type: line.type, Quantity: line.pack },
+                })
+              : await createResourceVariant(resource.id, body)
+            placeholder = null
             wrote = true
             current = { ...current, variants: [...current.variants, created] }
             lines = lines.map((row) => (row.key === line.key ? { ...row, id: created.id } : row))
@@ -501,6 +528,21 @@ export default function CatalogResourceFormModal({ resourceId = null, categories
             {field('total', { ...readOnlyStock, ...(lines.length ? { value: stockTotal('totalQuantity') } : {}) })}
             {field('rentPrice', { ...number, step: '0.01' })}
             {field('tags')}
+            <label>
+              <span className={labelClass}>{FIELD_LABELS.visible}</span>
+              <select
+                className={fieldClass}
+                value={form.visible ? 'true' : 'false'}
+                onChange={(e) => {
+                  setForm((prev) => ({ ...prev, visible: e.target.value === 'true' }))
+                  setError('')
+                }}
+                disabled={busy}
+              >
+                <option value="true">True</option>
+                <option value="false">False</option>
+              </select>
+            </label>
             <label className="sm:col-span-2">
               <span className={labelClass}>{FIELD_LABELS.address}</span>
               <select
